@@ -1,0 +1,263 @@
+package store_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/aed-runtime/aed/internal/store"
+)
+
+func openTestStore(t *testing.T) *store.Store {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func TestStoreSlotCASAndTopLevelDiff(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	slot, diff, err := st.UpsertSlotCAS(ctx, "rtl/lsu/ports", 0, `{"width":64,"stages":2}`, "init ports", "agent:lsu", nil)
+	if err != nil {
+		t.Fatalf("initial UpsertSlotCAS failed: %v", err)
+	}
+	if slot.Version != 1 {
+		t.Fatalf("version = %d, want 1", slot.Version)
+	}
+	if len(diff.Added) != 2 {
+		t.Fatalf("diff.Added = %v, want 2 keys", diff.Added)
+	}
+
+	// Wrong expected_version must return ErrCASConflict with latest slot
+	cur, _, err := st.UpsertSlotCAS(ctx, "rtl/lsu/ports", 0, `{"width":32}`, "stale write", "agent:arch", nil)
+	if !errors.Is(err, store.ErrCASConflict) {
+		t.Fatalf("err = %v, want ErrCASConflict", err)
+	}
+	if cur == nil || cur.Version != 1 || cur.UpdatedBy != "agent:lsu" {
+		t.Fatalf("conflict returned wrong current slot: %+v", cur)
+	}
+
+	// Valid CAS update computes added/changed/removed
+	slot2, diff2, err := st.UpsertSlotCAS(ctx, "rtl/lsu/ports", 1, `{"width":128,"bypass":true}`, "widen to 128", "agent:lsu", nil)
+	if err != nil {
+		t.Fatalf("second UpsertSlotCAS failed: %v", err)
+	}
+	if slot2.Version != 2 {
+		t.Fatalf("version = %d, want 2", slot2.Version)
+	}
+	if len(diff2.Changed) != 1 || diff2.Changed[0] != "width" ||
+		len(diff2.Added) != 1 || diff2.Added[0] != "bypass" ||
+		len(diff2.Removed) != 1 || diff2.Removed[0] != "stages" {
+		t.Fatalf("unexpected diff2: %+v", diff2)
+	}
+}
+
+func TestStoreLeasesMonotonicEpochAndTurnRAII(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	now := time.Now().UnixMilli()
+
+	// Acquire turn lease
+	turnID := int64(7)
+	l1, granted, err := st.AcquireLease(ctx, "lock/rtl/lsu", "lsu", "turn", &turnID, 0, now)
+	if err != nil || !granted {
+		t.Fatalf("AcquireLease 1 failed: granted=%v err=%v", granted, err)
+	}
+	if l1.Epoch != 1 {
+		t.Fatalf("epoch = %d, want 1", l1.Epoch)
+	}
+
+	// Competing agent denied while held
+	cur, granted, err := st.AcquireLease(ctx, "lock/rtl/lsu", "arch", "ttl", nil, 60, now)
+	if err != nil || granted {
+		t.Fatalf("expected arch acquire to be denied: granted=%v err=%v", granted, err)
+	}
+	if cur.Holder != "lsu" || cur.Epoch != 1 {
+		t.Fatalf("unexpected current holder: %+v", cur)
+	}
+
+	// RAII turn release clears holder but preserves monotonic epoch
+	released, err := st.ReleaseTurnLeases(ctx, "lsu")
+	if err != nil || len(released) != 1 || released[0] != "lock/rtl/lsu" {
+		t.Fatalf("ReleaseTurnLeases = %v, %v", released, err)
+	}
+
+	// Next acquire must get epoch == 2
+	l2, granted, err := st.AcquireLease(ctx, "lock/rtl/lsu", "arch", "ttl", nil, 1, now)
+	if err != nil || !granted || l2.Epoch != 2 {
+		t.Fatalf("re-acquire failed: l2=%+v granted=%v err=%v", l2, granted, err)
+	}
+
+	// Expired TTL lease can be acquired by another agent with epoch == 3
+	l3, granted, err := st.AcquireLease(ctx, "lock/rtl/lsu", "lsu", "ttl", nil, 60, now+5000)
+	if err != nil || !granted || l3.Epoch != 3 || l3.Holder != "lsu" {
+		t.Fatalf("expired acquire failed: l3=%+v granted=%v err=%v", l3, granted, err)
+	}
+
+	// Master lease force set & transfer
+	m1, err := st.ForceSetMaster(ctx, "arch")
+	if err != nil || m1.Holder != "arch" || m1.Epoch != 1 {
+		t.Fatalf("ForceSetMaster failed: %+v %v", m1, err)
+	}
+	m2, err := st.TransferLease(ctx, "role/master", "arch", "lsu")
+	if err != nil || m2.Holder != "lsu" || m2.Epoch != 2 {
+		t.Fatalf("TransferLease failed: %+v %v", m2, err)
+	}
+}
+
+func TestStoreDoubleCursorInboxExcludesWakeDelivered(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	if err := st.UpsertAgent(ctx, store.Agent{
+		ID:           "lsu",
+		Preset:       "codex",
+		Host:         "local",
+		WorktreeMode: "isolated",
+		WorktreePath: "/tmp/wt",
+		State:        "idle",
+		Capabilities: []string{"sub:bus/#", "sub:inbox/lsu"},
+		MaxTurns:     100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSubscription(ctx, "lsu", "bus/#", false, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSubscription(ctx, "lsu", "inbox/lsu", true, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	e1, err := st.InsertEvent(ctx, store.Event{Topic: "bus/rtl/a", Sender: "ext:ci", GroundingTTL: 8, PayloadJSON: `{"v":1}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2, err := st.InsertEvent(ctx, store.Event{Topic: "inbox/lsu", EffectiveTarget: "lsu", Sender: "agent:arch", GroundingTTL: 7, PayloadJSON: `{"v":2}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e3, err := st.InsertEvent(ctx, store.Event{Topic: "bus/rtl/b", Sender: "ext:ci", GroundingTTL: 8, PayloadJSON: `{"v":3}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mark e2 as already delivered in a wake kernel frame
+	if err := st.RecordWakeDelivered(ctx, "lsu", []int64{e2.Seq}); err != nil {
+		t.Fatal(err)
+	}
+
+	inbox, err := st.ListInboxEvents(ctx, "lsu", 50, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inbox) != 2 || inbox[0].Seq != e1.Seq || inbox[1].Seq != e3.Seq {
+		t.Fatalf("inbox seqs = %+v, want [%d, %d]", inbox, e1.Seq, e3.Seq)
+	}
+
+	// Second read after ack=true must return empty
+	inbox2, err := st.ListInboxEvents(ctx, "lsu", 50, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inbox2) != 0 {
+		t.Fatalf("expected empty inbox after ack, got %d", len(inbox2))
+	}
+}
+
+func TestStoreTranscriptFTS5AndFileTouches(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	if err := st.UpsertAgent(ctx, store.Agent{
+		ID: "lsu", Preset: "codex", Host: "local", WorktreeMode: "isolated", WorktreePath: "/tmp/wt", State: "idle", MaxTurns: 50,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	turn, err := st.StartTurn(ctx, "lsu", []int64{1}, 8, &store.GitAnchor{Host: "local", Branch: "aed/lsu", HeadSHA: "abc1234"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AppendTranscript(ctx, store.TranscriptItem{
+		TurnID:      turn.ID,
+		AgentID:     "lsu",
+		ItemSeq:     1,
+		Kind:        "tool_result",
+		ToolName:    "bash",
+		ContentText: "verilator failed on store_forwarding_hazard at cycle 1840",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordFileTouch(ctx, turn.ID, "lsu", "rtl/lsu/fwd.sv", "edit"); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, err := st.SearchTranscript(ctx, "lsu", "store_forwarding_hazard", 10)
+	if err != nil {
+		t.Fatalf("SearchTranscript failed: %v", err)
+	}
+	if len(hits) != 1 || hits[0].TurnID != turn.ID {
+		t.Fatalf("hits = %+v, want 1 hit in turn %d", hits, turn.ID)
+	}
+
+	touches, err := st.QueryFileTouches(ctx, "rtl/lsu/fwd.sv", 10)
+	if err != nil {
+		t.Fatalf("QueryFileTouches failed: %v", err)
+	}
+	if len(touches) != 1 || touches[0].AgentID != "lsu" || touches[0].Op != "edit" {
+		t.Fatalf("touches = %+v", touches)
+	}
+}
+
+func TestStoreConcurrentWritersAndReaders(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(2)
+		go func(id int) {
+			defer wg.Done()
+			payload, _ := json.Marshal(map[string]int{"w": id})
+			for j := 0; j < 10; j++ {
+				if _, err := st.InsertEvent(ctx, store.Event{
+					Topic:        "bus/perf/ping",
+					Sender:       "ext:bench",
+					GroundingTTL: 8,
+					PayloadJSON:  string(payload),
+				}); err != nil {
+					t.Errorf("concurrent InsertEvent failed: %v", err)
+					return
+				}
+			}
+		}(i)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				if _, err := st.ListEventsSince(ctx, "bus/#", 0, 20); err != nil {
+					t.Errorf("concurrent ListEventsSince failed: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	all, err := st.ListEventsSince(ctx, "bus/#", 0, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 100 {
+		t.Fatalf("got %d events, want 100", len(all))
+	}
+}

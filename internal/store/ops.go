@@ -1,0 +1,1345 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/aed-runtime/aed/internal/config"
+)
+
+func nowMS() int64 { return time.Now().UnixMilli() }
+
+func nullStr(s string) sql.NullString {
+	if s == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: s, Valid: true}
+}
+
+func nullInt64(p *int64) sql.NullInt64 {
+	if p == nil {
+		return sql.NullInt64{}
+	}
+	return sql.NullInt64{Int64: *p, Valid: true}
+}
+
+func ptrInt64(n sql.NullInt64) *int64 {
+	if !n.Valid {
+		return nil
+	}
+	v := n.Int64
+	return &v
+}
+
+func marshalAnchor(a *GitAnchor) sql.NullString {
+	if a == nil {
+		return sql.NullString{}
+	}
+	b, _ := json.Marshal(a)
+	return sql.NullString{String: string(b), Valid: true}
+}
+
+func unmarshalAnchor(ns sql.NullString) *GitAnchor {
+	if !ns.Valid || ns.String == "" {
+		return nil
+	}
+	var a GitAnchor
+	if err := json.Unmarshal([]byte(ns.String), &a); err != nil {
+		return nil
+	}
+	return &a
+}
+
+// --- Agents ---
+
+func (s *Store) UpsertAgent(ctx context.Context, a Agent) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if a.CreatedAt == 0 {
+		a.CreatedAt = nowMS()
+	}
+	if a.Host == "" {
+		a.Host = "local"
+	}
+	capsJSON, _ := json.Marshal(a.Capabilities)
+	if a.Capabilities == nil {
+		capsJSON = []byte("[]")
+	}
+	mask := 0
+	if a.MaskNonIRQ {
+		mask = 1
+	}
+	_, err := s.wdb.ExecContext(ctx, `
+		INSERT INTO agents(
+			id, parent_id, preset, host, worktree_mode, worktree_path, git_branch,
+			acp_session_id, state, mask_non_irq, capabilities_json, turns_used,
+			max_turns, expires_at, last_inbox_ack_seq, last_wake_eval_seq,
+			context_tokens_est, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			preset = excluded.preset,
+			host = excluded.host,
+			worktree_mode = excluded.worktree_mode,
+			worktree_path = excluded.worktree_path,
+			git_branch = COALESCE(excluded.git_branch, agents.git_branch),
+			capabilities_json = excluded.capabilities_json,
+			max_turns = excluded.max_turns,
+			expires_at = excluded.expires_at
+	`,
+		a.ID, nullStr(a.ParentID), a.Preset, a.Host, a.WorktreeMode, a.WorktreePath,
+		nullStr(a.GitBranch), nullStr(a.ACPSessionID), a.State, mask, string(capsJSON),
+		a.TurnsUsed, a.MaxTurns, nullInt64(a.ExpiresAt), a.LastInboxAckSeq,
+		a.LastWakeEvalSeq, a.ContextTokensEst, a.CreatedAt,
+	)
+	return err
+}
+
+func scanAgent(sc interface{ Scan(...any) error }) (Agent, error) {
+	var a Agent
+	var parentID, gitBranch, sessID sql.NullString
+	var mask int
+	var capsStr string
+	var exp sql.NullInt64
+	err := sc.Scan(
+		&a.ID, &parentID, &a.Preset, &a.Host, &a.WorktreeMode, &a.WorktreePath,
+		&gitBranch, &sessID, &a.State, &mask, &capsStr, &a.TurnsUsed,
+		&a.MaxTurns, &exp, &a.LastInboxAckSeq, &a.LastWakeEvalSeq,
+		&a.ContextTokensEst, &a.CreatedAt,
+	)
+	if err != nil {
+		return Agent{}, err
+	}
+	a.ParentID = parentID.String
+	a.GitBranch = gitBranch.String
+	a.ACPSessionID = sessID.String
+	a.MaskNonIRQ = mask != 0
+	a.ExpiresAt = ptrInt64(exp)
+	_ = json.Unmarshal([]byte(capsStr), &a.Capabilities)
+	return a, nil
+}
+
+const agentCols = `id, parent_id, preset, host, worktree_mode, worktree_path, git_branch,
+	acp_session_id, state, mask_non_irq, capabilities_json, turns_used,
+	max_turns, expires_at, last_inbox_ack_seq, last_wake_eval_seq,
+	context_tokens_est, created_at`
+
+func (s *Store) GetAgent(ctx context.Context, id string) (*Agent, error) {
+	row := s.rdb.QueryRowContext(ctx, `SELECT `+agentCols+` FROM agents WHERE id = ?`, id)
+	a, err := scanAgent(row)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+func (s *Store) ListAgents(ctx context.Context) ([]Agent, error) {
+	rows, err := s.rdb.QueryContext(ctx, `SELECT `+agentCols+` FROM agents ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Agent
+	for rows.Next() {
+		a, err := scanAgent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CountActiveChildren(ctx context.Context, parentID string) (int, error) {
+	var n int
+	err := s.rdb.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM agents WHERE parent_id = ? AND state != 'stopped'`, parentID).Scan(&n)
+	return n, err
+}
+
+func (s *Store) UpdateAgentState(ctx context.Context, id, state string) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	_, err := s.wdb.ExecContext(ctx, `UPDATE agents SET state = ? WHERE id = ?`, state, id)
+	return err
+}
+
+func (s *Store) UpdateAgentSession(ctx context.Context, id, sessionID string) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	_, err := s.wdb.ExecContext(ctx, `UPDATE agents SET acp_session_id = ? WHERE id = ?`, nullStr(sessionID), id)
+	return err
+}
+
+func (s *Store) UpdateAgentMask(ctx context.Context, id string, mask bool) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	m := 0
+	if mask {
+		m = 1
+	}
+	_, err := s.wdb.ExecContext(ctx, `UPDATE agents SET mask_non_irq = ? WHERE id = ?`, m, id)
+	return err
+}
+
+func (s *Store) UpdateAgentCursors(ctx context.Context, id string, wakeSeq, inboxSeq *int64) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if wakeSeq != nil {
+		if _, err := s.wdb.ExecContext(ctx, `UPDATE agents SET last_wake_eval_seq = MAX(last_wake_eval_seq, ?) WHERE id = ?`, *wakeSeq, id); err != nil {
+			return err
+		}
+	}
+	if inboxSeq != nil {
+		if _, err := s.wdb.ExecContext(ctx, `UPDATE agents SET last_inbox_ack_seq = MAX(last_inbox_ack_seq, ?) WHERE id = ?`, *inboxSeq, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) AdjustAgentTurns(ctx context.Context, id string, deltaUsed, deltaMax int, contextTokensEst *int) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if contextTokensEst != nil {
+		_, err := s.wdb.ExecContext(ctx,
+			`UPDATE agents SET turns_used = turns_used + ?, max_turns = max_turns + ?, context_tokens_est = ? WHERE id = ?`,
+			deltaUsed, deltaMax, *contextTokensEst, id)
+		return err
+	}
+	_, err := s.wdb.ExecContext(ctx,
+		`UPDATE agents SET turns_used = turns_used + ?, max_turns = max_turns + ? WHERE id = ?`,
+		deltaUsed, deltaMax, id)
+	return err
+}
+
+// --- Events ---
+
+func (s *Store) InsertEvent(ctx context.Context, e Event) (*Event, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if e.CreatedAt == 0 {
+		e.CreatedAt = nowMS()
+	}
+	if e.PayloadJSON == "" {
+		e.PayloadJSON = "{}"
+	}
+	res, err := s.wdb.ExecContext(ctx, `
+		INSERT INTO events(
+			topic, effective_target, sender, causation_turn_id, causation_seq,
+			grounding_ttl, fence_epoch, reply_to, git_anchor_json, payload_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.Topic, nullStr(e.EffectiveTarget), e.Sender, nullInt64(e.CausationTurnID),
+		nullInt64(e.CausationSeq), e.GroundingTTL, nullInt64(e.FenceEpoch),
+		nullStr(e.ReplyTo), marshalAnchor(e.GitAnchor), e.PayloadJSON, e.CreatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	seq, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	e.Seq = seq
+	return &e, nil
+}
+
+func scanEvent(sc interface{ Scan(...any) error }) (Event, error) {
+	var e Event
+	var eff, replyTo, gitJSON sql.NullString
+	var cTurn, cSeq, fEpoch sql.NullInt64
+	err := sc.Scan(
+		&e.Seq, &e.Topic, &eff, &e.Sender, &cTurn, &cSeq,
+		&e.GroundingTTL, &fEpoch, &replyTo, &gitJSON, &e.PayloadJSON, &e.CreatedAt,
+	)
+	if err != nil {
+		return Event{}, err
+	}
+	e.EffectiveTarget = eff.String
+	e.ReplyTo = replyTo.String
+	e.CausationTurnID = ptrInt64(cTurn)
+	e.CausationSeq = ptrInt64(cSeq)
+	e.FenceEpoch = ptrInt64(fEpoch)
+	e.GitAnchor = unmarshalAnchor(gitJSON)
+	return e, nil
+}
+
+const eventCols = `seq, topic, effective_target, sender, causation_turn_id, causation_seq,
+	grounding_ttl, fence_epoch, reply_to, git_anchor_json, payload_json, created_at`
+
+func (s *Store) ListEventsSince(ctx context.Context, topicFilter string, sinceSeq int64, limit int) ([]Event, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	rows, err := s.rdb.QueryContext(ctx,
+		`SELECT `+eventCols+` FROM events WHERE seq > ? ORDER BY seq ASC`, sinceSeq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Event
+	for rows.Next() {
+		ev, err := scanEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		if topicFilter == "" || topicFilter == "#" || config.TopicMatch(topicFilter, ev.Topic) {
+			out = append(out, ev)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) RecordWakeDelivered(ctx context.Context, agentID string, seqs []int64) error {
+	if len(seqs) == 0 {
+		return nil
+	}
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO wake_delivered(agent_id, event_seq) VALUES (?, ?)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, seq := range seqs {
+		if _, err := stmt.ExecContext(ctx, agentID, seq); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ListInboxEvents(ctx context.Context, agentID string, limit int, ack bool) ([]Event, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	ag, err := s.GetAgent(ctx, agentID)
+	if err != nil {
+		return nil, err
+	}
+	subs, err := s.ListSubscriptions(ctx, agentID)
+	if err != nil {
+		return nil, err
+	}
+
+	rows, err := s.rdb.QueryContext(ctx, `
+		SELECT `+eventCols+`
+		FROM events e
+		WHERE e.seq > ?
+		  AND NOT EXISTS (
+		      SELECT 1 FROM wake_delivered w WHERE w.agent_id = ? AND w.event_seq = e.seq
+		  )
+		ORDER BY e.seq ASC`, ag.LastInboxAckSeq, agentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var matched []Event
+	var maxSeq int64
+	for rows.Next() {
+		ev, err := scanEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		hit := ev.EffectiveTarget == agentID
+		if !hit {
+			for _, sub := range subs {
+				if config.TopicMatch(sub.TopicFilter, ev.Topic) {
+					hit = true
+					break
+				}
+			}
+		}
+		if hit {
+			matched = append(matched, ev)
+			if ev.Seq > maxSeq {
+				maxSeq = ev.Seq
+			}
+			if len(matched) >= limit {
+				break
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if ack && maxSeq > 0 {
+		if err := s.UpdateAgentCursors(ctx, agentID, nil, &maxSeq); err != nil {
+			return nil, err
+		}
+	}
+	return matched, nil
+}
+
+func (s *Store) CountUnreadInbox(ctx context.Context, agentID string) (int, error) {
+	evs, err := s.ListInboxEvents(ctx, agentID, 200, false)
+	if err != nil {
+		return 0, err
+	}
+	return len(evs), nil
+}
+
+// --- Subscriptions ---
+
+func (s *Store) SetSubscription(ctx context.Context, agentID, topicFilter string, wake bool, createdSeq int64) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	w := 0
+	if wake {
+		w = 1
+	}
+	_, err := s.wdb.ExecContext(ctx, `
+		INSERT INTO subscriptions(agent_id, topic_filter, wake, created_seq)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(agent_id, topic_filter) DO UPDATE SET wake = excluded.wake`,
+		agentID, topicFilter, w, createdSeq)
+	return err
+}
+
+func (s *Store) DeleteSubscription(ctx context.Context, agentID, topicFilter string) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	_, err := s.wdb.ExecContext(ctx, `DELETE FROM subscriptions WHERE agent_id = ? AND topic_filter = ?`, agentID, topicFilter)
+	return err
+}
+
+func (s *Store) ListSubscriptions(ctx context.Context, agentID string) ([]Subscription, error) {
+	rows, err := s.rdb.QueryContext(ctx,
+		`SELECT agent_id, topic_filter, wake, created_seq FROM subscriptions WHERE agent_id = ? ORDER BY topic_filter ASC`, agentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Subscription
+	for rows.Next() {
+		var sub Subscription
+		var w int
+		if err := rows.Scan(&sub.AgentID, &sub.TopicFilter, &w, &sub.CreatedSeq); err != nil {
+			return nil, err
+		}
+		sub.Wake = w != 0
+		out = append(out, sub)
+	}
+	return out, rows.Err()
+}
+
+// --- Waits ---
+
+func (s *Store) CreateWait(ctx context.Context, w Wait) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if w.CreatedAt == 0 {
+		w.CreatedAt = nowMS()
+	}
+	if w.Status == "" {
+		w.Status = "armed"
+	}
+	anyJSON, _ := json.Marshal(w.AnyFilters)
+	allJSON, _ := json.Marshal(w.AllFilters)
+	oblJSON, _ := json.Marshal(w.ObligationIDs)
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Calling aed_await overwrites any prior armed wait for the same agent.
+	if _, err := tx.ExecContext(ctx, `UPDATE waits SET status = 'cancelled' WHERE agent_id = ? AND status = 'armed'`, w.AgentID); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO waits(id, agent_id, armed_at_seq, any_filters_json, all_filters_json, obligation_ids_json, deadline_ms, status, triggered_by_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		w.ID, w.AgentID, w.ArmedAtSeq, string(anyJSON), string(allJSON), string(oblJSON),
+		nullInt64(w.DeadlineMS), w.Status, nullStr(w.TriggeredBy), w.CreatedAt,
+	)
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ListArmedWaits(ctx context.Context, agentID string) ([]Wait, error) {
+	var rows *sql.Rows
+	var err error
+	if agentID == "" {
+		rows, err = s.rdb.QueryContext(ctx, `
+			SELECT id, agent_id, armed_at_seq, any_filters_json, all_filters_json, obligation_ids_json, deadline_ms, status, triggered_by_json, created_at
+			FROM waits WHERE status = 'armed' ORDER BY created_at ASC`)
+	} else {
+		rows, err = s.rdb.QueryContext(ctx, `
+			SELECT id, agent_id, armed_at_seq, any_filters_json, all_filters_json, obligation_ids_json, deadline_ms, status, triggered_by_json, created_at
+			FROM waits WHERE status = 'armed' AND agent_id = ? ORDER BY created_at ASC`, agentID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Wait
+	for rows.Next() {
+		var w Wait
+		var anyS, allS, oblS, trig sql.NullString
+		var dl sql.NullInt64
+		if err := rows.Scan(&w.ID, &w.AgentID, &w.ArmedAtSeq, &anyS, &allS, &oblS, &dl, &w.Status, &trig, &w.CreatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(anyS.String), &w.AnyFilters)
+		_ = json.Unmarshal([]byte(allS.String), &w.AllFilters)
+		_ = json.Unmarshal([]byte(oblS.String), &w.ObligationIDs)
+		w.DeadlineMS = ptrInt64(dl)
+		w.TriggeredBy = trig.String
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) TriggerWait(ctx context.Context, waitID, triggeredByJSON string) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	_, err := s.wdb.ExecContext(ctx,
+		`UPDATE waits SET status = 'triggered', triggered_by_json = ? WHERE id = ? AND status = 'armed'`,
+		triggeredByJSON, waitID)
+	return err
+}
+
+func (s *Store) CancelWaitsForAgent(ctx context.Context, agentID string) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	_, err := s.wdb.ExecContext(ctx, `UPDATE waits SET status = 'cancelled' WHERE agent_id = ? AND status = 'armed'`, agentID)
+	return err
+}
+
+// --- Slots (CAS) ---
+
+func computeSlotDiff(oldJSON, newJSON string) SlotDiff {
+	var oldM, newM map[string]any
+	_ = json.Unmarshal([]byte(oldJSON), &oldM)
+	_ = json.Unmarshal([]byte(newJSON), &newM)
+	var d SlotDiff
+	for k, nv := range newM {
+		ov, exists := oldM[k]
+		if !exists {
+			d.Added = append(d.Added, k)
+		} else if !reflect.DeepEqual(ov, nv) {
+			d.Changed = append(d.Changed, k)
+		}
+	}
+	for k := range oldM {
+		if _, exists := newM[k]; !exists {
+			d.Removed = append(d.Removed, k)
+		}
+	}
+	sort.Strings(d.Added)
+	sort.Strings(d.Changed)
+	sort.Strings(d.Removed)
+	return d
+}
+
+func (s *Store) UpsertSlotCAS(ctx context.Context, key string, expectedVersion int, contentJSON, summary, updatedBy string, turnID *int64) (*Slot, SlotDiff, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, SlotDiff{}, err
+	}
+	defer tx.Rollback()
+
+	var cur Slot
+	var curTurn sql.NullInt64
+	err = tx.QueryRowContext(ctx,
+		`SELECT key, version, content_json, summary, updated_by, updated_turn_id, updated_at FROM slots WHERE key = ?`, key).
+		Scan(&cur.Key, &cur.Version, &cur.ContentJSON, &cur.Summary, &cur.UpdatedBy, &curTurn, &cur.UpdatedAt)
+	if err == sql.ErrNoRows {
+		if expectedVersion != 0 {
+			return nil, SlotDiff{}, ErrCASConflict
+		}
+		now := nowMS()
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO slots(key, version, content_json, summary, updated_by, updated_turn_id, updated_at) VALUES (?, 1, ?, ?, ?, ?, ?)`,
+			key, contentJSON, summary, updatedBy, nullInt64(turnID), now)
+		if err != nil {
+			return nil, SlotDiff{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, SlotDiff{}, err
+		}
+		diff := computeSlotDiff("{}", contentJSON)
+		return &Slot{
+			Key: key, Version: 1, ContentJSON: contentJSON, Summary: summary,
+			UpdatedBy: updatedBy, UpdatedTurnID: turnID, UpdatedAt: now,
+		}, diff, nil
+	}
+	if err != nil {
+		return nil, SlotDiff{}, err
+	}
+	cur.UpdatedTurnID = ptrInt64(curTurn)
+	if cur.Version != expectedVersion {
+		return &cur, SlotDiff{}, ErrCASConflict
+	}
+
+	nextVer := cur.Version + 1
+	now := nowMS()
+	_, err = tx.ExecContext(ctx,
+		`UPDATE slots SET version = ?, content_json = ?, summary = ?, updated_by = ?, updated_turn_id = ?, updated_at = ? WHERE key = ?`,
+		nextVer, contentJSON, summary, updatedBy, nullInt64(turnID), now, key)
+	if err != nil {
+		return nil, SlotDiff{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, SlotDiff{}, err
+	}
+	diff := computeSlotDiff(cur.ContentJSON, contentJSON)
+	return &Slot{
+		Key: key, Version: nextVer, ContentJSON: contentJSON, Summary: summary,
+		UpdatedBy: updatedBy, UpdatedTurnID: turnID, UpdatedAt: now,
+	}, diff, nil
+}
+
+func (s *Store) GetSlot(ctx context.Context, key string) (*Slot, error) {
+	var sl Slot
+	var turnID sql.NullInt64
+	err := s.rdb.QueryRowContext(ctx,
+		`SELECT key, version, content_json, summary, updated_by, updated_turn_id, updated_at FROM slots WHERE key = ?`, key).
+		Scan(&sl.Key, &sl.Version, &sl.ContentJSON, &sl.Summary, &sl.UpdatedBy, &turnID, &sl.UpdatedAt)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	sl.UpdatedTurnID = ptrInt64(turnID)
+	return &sl, nil
+}
+
+func (s *Store) ListSlots(ctx context.Context) ([]Slot, error) {
+	rows, err := s.rdb.QueryContext(ctx,
+		`SELECT key, version, content_json, summary, updated_by, updated_turn_id, updated_at FROM slots ORDER BY key ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Slot
+	for rows.Next() {
+		var sl Slot
+		var turnID sql.NullInt64
+		if err := rows.Scan(&sl.Key, &sl.Version, &sl.ContentJSON, &sl.Summary, &sl.UpdatedBy, &turnID, &sl.UpdatedAt); err != nil {
+			return nil, err
+		}
+		sl.UpdatedTurnID = ptrInt64(turnID)
+		out = append(out, sl)
+	}
+	return out, rows.Err()
+}
+
+// --- Obligations ---
+
+func (s *Store) OpenObligation(ctx context.Context, o Obligation) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	reqClean := 0
+	if o.RequireCleanGit {
+		reqClean = 1
+	}
+	if o.SpecJSON == "" {
+		o.SpecJSON = "{}"
+	}
+	if o.Status == "" {
+		o.Status = "open"
+	}
+	_, err := s.wdb.ExecContext(ctx, `
+		INSERT INTO obligations(
+			id, parent_id, issuer, assignee, title, spec_json,
+			require_clean_git, status, result_json, resolved_git_json, created_seq, updated_seq
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		o.ID, nullStr(o.ParentID), o.Issuer, o.Assignee, o.Title, o.SpecJSON,
+		reqClean, o.Status, nullStr(o.ResultJSON), marshalAnchor(o.ResolvedGit),
+		o.CreatedSeq, o.UpdatedSeq,
+	)
+	return err
+}
+
+func (s *Store) TransitionObligation(ctx context.Context, id, newStatus, resultJSON string, resolvedGit *GitAnchor, updatedSeq int64) (*Obligation, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	res, err := s.wdb.ExecContext(ctx, `
+		UPDATE obligations
+		SET status = ?, result_json = COALESCE(NULLIF(?, ''), result_json),
+		    resolved_git_json = COALESCE(?, resolved_git_json), updated_seq = ?
+		WHERE id = ?`,
+		newStatus, resultJSON, marshalAnchor(resolvedGit), updatedSeq, id)
+	if err != nil {
+		return nil, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, ErrNotFound
+	}
+	return s.getObligationLocked(ctx, id)
+}
+
+func (s *Store) getObligationLocked(ctx context.Context, id string) (*Obligation, error) {
+	row := s.wdb.QueryRowContext(ctx, `
+		SELECT id, parent_id, issuer, assignee, title, spec_json, require_clean_git, status, result_json, resolved_git_json, created_seq, updated_seq
+		FROM obligations WHERE id = ?`, id)
+	o, err := scanObligation(row)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotFound
+	}
+	return &o, err
+}
+
+func scanObligation(sc interface{ Scan(...any) error }) (Obligation, error) {
+	var o Obligation
+	var parentID, resJSON, gitJSON sql.NullString
+	var reqClean int
+	err := sc.Scan(
+		&o.ID, &parentID, &o.Issuer, &o.Assignee, &o.Title, &o.SpecJSON,
+		&reqClean, &o.Status, &resJSON, &gitJSON, &o.CreatedSeq, &o.UpdatedSeq,
+	)
+	if err != nil {
+		return Obligation{}, err
+	}
+	o.ParentID = parentID.String
+	o.RequireCleanGit = reqClean != 0
+	o.ResultJSON = resJSON.String
+	o.ResolvedGit = unmarshalAnchor(gitJSON)
+	return o, nil
+}
+
+func (s *Store) GetObligation(ctx context.Context, id string) (*Obligation, error) {
+	row := s.rdb.QueryRowContext(ctx, `
+		SELECT id, parent_id, issuer, assignee, title, spec_json, require_clean_git, status, result_json, resolved_git_json, created_seq, updated_seq
+		FROM obligations WHERE id = ?`, id)
+	o, err := scanObligation(row)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &o, nil
+}
+
+func (s *Store) ListObligations(ctx context.Context, status, assignee string) ([]Obligation, error) {
+	var conds []string
+	var args []any
+	if status != "" {
+		conds = append(conds, "status = ?")
+		args = append(args, status)
+	}
+	if assignee != "" {
+		conds = append(conds, "assignee = ?")
+		args = append(args, assignee)
+	}
+	q := `SELECT id, parent_id, issuer, assignee, title, spec_json, require_clean_git, status, result_json, resolved_git_json, created_seq, updated_seq FROM obligations`
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	q += " ORDER BY created_seq ASC"
+	rows, err := s.rdb.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Obligation
+	for rows.Next() {
+		o, err := scanObligation(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CountOpenObligations(ctx context.Context) (int, []string, error) {
+	rows, err := s.rdb.QueryContext(ctx, `SELECT id FROM obligations WHERE status IN ('open', 'claimed') ORDER BY id ASC`)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return 0, nil, err
+		}
+		ids = append(ids, id)
+	}
+	return len(ids), ids, rows.Err()
+}
+
+// --- Leases ---
+
+func (s *Store) AcquireLease(ctx context.Context, resource, caller, scope string, boundTurnID *int64, ttlSec int, nowMs int64) (*Lease, bool, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if nowMs == 0 {
+		nowMs = nowMS()
+	}
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+
+	var cur Lease
+	var holder sql.NullString
+	var bTurn, exp sql.NullInt64
+	err = tx.QueryRowContext(ctx, `SELECT resource, holder, epoch, scope, bound_turn_id, expires_at FROM leases WHERE resource = ?`, resource).
+		Scan(&cur.Resource, &holder, &cur.Epoch, &cur.Scope, &bTurn, &exp)
+	exists := true
+	if err == sql.ErrNoRows {
+		exists = false
+	} else if err != nil {
+		return nil, false, err
+	}
+	cur.Holder = holder.String
+	cur.BoundTurnID = ptrInt64(bTurn)
+	cur.ExpiresAt = ptrInt64(exp)
+
+	if exists && cur.Holder != "" && cur.Holder != caller {
+		if cur.ExpiresAt == nil || *cur.ExpiresAt > nowMs {
+			return &cur, false, nil
+		}
+	}
+
+	nextEpoch := cur.Epoch + 1
+	var nextExp *int64
+	if ttlSec > 0 {
+		v := nowMs + int64(ttlSec)*1000
+		nextExp = &v
+	}
+	if !exists {
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO leases(resource, holder, epoch, scope, bound_turn_id, expires_at) VALUES (?, ?, ?, ?, ?, ?)`,
+			resource, caller, nextEpoch, scope, nullInt64(boundTurnID), nullInt64(nextExp))
+	} else {
+		_, err = tx.ExecContext(ctx,
+			`UPDATE leases SET holder = ?, epoch = ?, scope = ?, bound_turn_id = ?, expires_at = ? WHERE resource = ?`,
+			caller, nextEpoch, scope, nullInt64(boundTurnID), nullInt64(nextExp), resource)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return &Lease{
+		Resource: resource, Holder: caller, Epoch: nextEpoch, Scope: scope,
+		BoundTurnID: boundTurnID, ExpiresAt: nextExp,
+	}, true, nil
+}
+
+func (s *Store) ReleaseLease(ctx context.Context, resource, caller string) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	res, err := s.wdb.ExecContext(ctx,
+		`UPDATE leases SET holder = NULL, bound_turn_id = NULL, expires_at = NULL WHERE resource = ? AND holder = ?`,
+		resource, caller)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrStaleLease
+	}
+	return nil
+}
+
+func (s *Store) TransferLease(ctx context.Context, resource, fromHolder, toHolder string) (*Lease, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var epoch int64
+	var holder sql.NullString
+	var scope string
+	var exp sql.NullInt64
+	err = tx.QueryRowContext(ctx, `SELECT holder, epoch, scope, expires_at FROM leases WHERE resource = ?`, resource).
+		Scan(&holder, &epoch, &scope, &exp)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if holder.String != fromHolder {
+		return nil, ErrStaleLease
+	}
+	nextEpoch := epoch + 1
+	_, err = tx.ExecContext(ctx,
+		`UPDATE leases SET holder = ?, epoch = ?, bound_turn_id = NULL WHERE resource = ?`,
+		toHolder, nextEpoch, resource)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &Lease{Resource: resource, Holder: toHolder, Epoch: nextEpoch, Scope: scope, ExpiresAt: ptrInt64(exp)}, nil
+}
+
+func (s *Store) ForceSetMaster(ctx context.Context, agentID string) (*Lease, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var epoch int64
+	err = tx.QueryRowContext(ctx, `SELECT epoch FROM leases WHERE resource = 'role/master'`).Scan(&epoch)
+	if err == sql.ErrNoRows {
+		epoch = 0
+		_, err = tx.ExecContext(ctx,
+			`INSERT INTO leases(resource, holder, epoch, scope, bound_turn_id, expires_at) VALUES ('role/master', ?, 1, 'manual_role', NULL, NULL)`,
+			agentID)
+		if err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return &Lease{Resource: "role/master", Holder: agentID, Epoch: 1, Scope: "manual_role"}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	nextEpoch := epoch + 1
+	_, err = tx.ExecContext(ctx,
+		`UPDATE leases SET holder = ?, epoch = ?, scope = 'manual_role', bound_turn_id = NULL, expires_at = NULL WHERE resource = 'role/master'`,
+		agentID, nextEpoch)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &Lease{Resource: "role/master", Holder: agentID, Epoch: nextEpoch, Scope: "manual_role"}, nil
+}
+
+func (s *Store) GetLease(ctx context.Context, resource string) (*Lease, error) {
+	var l Lease
+	var holder sql.NullString
+	var bTurn, exp sql.NullInt64
+	err := s.rdb.QueryRowContext(ctx,
+		`SELECT resource, holder, epoch, scope, bound_turn_id, expires_at FROM leases WHERE resource = ?`, resource).
+		Scan(&l.Resource, &holder, &l.Epoch, &l.Scope, &bTurn, &exp)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	l.Holder = holder.String
+	l.BoundTurnID = ptrInt64(bTurn)
+	l.ExpiresAt = ptrInt64(exp)
+	return &l, nil
+}
+
+func (s *Store) ListActiveLeases(ctx context.Context, holderFilter string) ([]Lease, error) {
+	q := `SELECT resource, holder, epoch, scope, bound_turn_id, expires_at FROM leases WHERE holder IS NOT NULL`
+	var args []any
+	if holderFilter != "" {
+		q += ` AND holder = ?`
+		args = append(args, holderFilter)
+	}
+	q += ` ORDER BY resource ASC`
+	rows, err := s.rdb.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Lease
+	for rows.Next() {
+		var l Lease
+		var holder sql.NullString
+		var bTurn, exp sql.NullInt64
+		if err := rows.Scan(&l.Resource, &holder, &l.Epoch, &l.Scope, &bTurn, &exp); err != nil {
+			return nil, err
+		}
+		l.Holder = holder.String
+		l.BoundTurnID = ptrInt64(bTurn)
+		l.ExpiresAt = ptrInt64(exp)
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ReleaseTurnLeases(ctx context.Context, agentID string) ([]string, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `SELECT resource FROM leases WHERE holder = ? AND scope = 'turn'`, agentID)
+	if err != nil {
+		return nil, err
+	}
+	var released []string
+	for rows.Next() {
+		var r string
+		if err := rows.Scan(&r); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		released = append(released, r)
+	}
+	rows.Close()
+	if len(released) > 0 {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE leases SET holder = NULL, bound_turn_id = NULL, expires_at = NULL WHERE holder = ? AND scope = 'turn'`,
+			agentID); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return released, nil
+}
+
+func (s *Store) ExpireLeases(ctx context.Context, nowMs int64) ([]Lease, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT resource, holder, epoch, scope, bound_turn_id, expires_at FROM leases WHERE holder IS NOT NULL AND expires_at IS NOT NULL AND expires_at <= ?`,
+		nowMs)
+	if err != nil {
+		return nil, err
+	}
+	var expired []Lease
+	for rows.Next() {
+		var l Lease
+		var h sql.NullString
+		var bt, exp sql.NullInt64
+		if err := rows.Scan(&l.Resource, &h, &l.Epoch, &l.Scope, &bt, &exp); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		l.Holder = h.String
+		l.BoundTurnID = ptrInt64(bt)
+		l.ExpiresAt = ptrInt64(exp)
+		expired = append(expired, l)
+	}
+	rows.Close()
+	if len(expired) > 0 {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE leases SET holder = NULL, bound_turn_id = NULL, expires_at = NULL WHERE holder IS NOT NULL AND expires_at IS NOT NULL AND expires_at <= ?`,
+			nowMs); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return expired, nil
+}
+
+// --- Turns, Transcripts & File Touches ---
+
+func (s *Store) StartTurn(ctx context.Context, agentID string, triggerSeqs []int64, inheritedTTL int, gitStart *GitAnchor) (*Turn, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if triggerSeqs == nil {
+		triggerSeqs = []int64{}
+	}
+	trigJSON, _ := json.Marshal(triggerSeqs)
+	now := nowMS()
+	res, err := s.wdb.ExecContext(ctx, `
+		INSERT INTO turns(agent_id, trigger_seqs_json, inherited_ttl, git_start_json, started_at)
+		VALUES (?, ?, ?, ?, ?)`,
+		agentID, string(trigJSON), inheritedTTL, marshalAnchor(gitStart), now)
+	if err != nil {
+		return nil, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	return &Turn{
+		ID: id, AgentID: agentID, TriggerSeqs: triggerSeqs,
+		InheritedTTL: inheritedTTL, GitStart: gitStart, StartedAt: now,
+	}, nil
+}
+
+func (s *Store) EndTurn(ctx context.Context, turnID int64, gitEnd *GitAnchor, inTok, cachedTok, outTok int, stopReason string) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	now := nowMS()
+	_, err := s.wdb.ExecContext(ctx, `
+		UPDATE turns
+		SET git_end_json = ?, input_tokens = ?, cached_tokens = ?, output_tokens = ?, stop_reason = ?, ended_at = ?
+		WHERE id = ?`,
+		marshalAnchor(gitEnd), inTok, cachedTok, outTok, stopReason, now, turnID)
+	return err
+}
+
+func scanTurn(sc interface{ Scan(...any) error }) (Turn, error) {
+	var t Turn
+	var trigStr string
+	var gs, ge, sr sql.NullString
+	var ended sql.NullInt64
+	err := sc.Scan(
+		&t.ID, &t.AgentID, &trigStr, &t.InheritedTTL, &gs, &ge,
+		&t.InputTokens, &t.CachedTokens, &t.OutputTokens, &sr, &t.StartedAt, &ended,
+	)
+	if err != nil {
+		return Turn{}, err
+	}
+	_ = json.Unmarshal([]byte(trigStr), &t.TriggerSeqs)
+	t.GitStart = unmarshalAnchor(gs)
+	t.GitEnd = unmarshalAnchor(ge)
+	t.StopReason = sr.String
+	t.EndedAt = ptrInt64(ended)
+	return t, nil
+}
+
+const turnCols = `id, agent_id, trigger_seqs_json, inherited_ttl, git_start_json, git_end_json,
+	input_tokens, cached_tokens, output_tokens, stop_reason, started_at, ended_at`
+
+func (s *Store) GetTurn(ctx context.Context, turnID int64) (*Turn, error) {
+	row := s.rdb.QueryRowContext(ctx, `SELECT `+turnCols+` FROM turns WHERE id = ?`, turnID)
+	t, err := scanTurn(row)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+func (s *Store) ListTurns(ctx context.Context, agentID string, limit int) ([]Turn, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	var rows *sql.Rows
+	var err error
+	if agentID == "" {
+		rows, err = s.rdb.QueryContext(ctx, `SELECT `+turnCols+` FROM turns ORDER BY id DESC LIMIT ?`, limit)
+	} else {
+		rows, err = s.rdb.QueryContext(ctx, `SELECT `+turnCols+` FROM turns WHERE agent_id = ? ORDER BY id DESC LIMIT ?`, agentID, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Turn
+	for rows.Next() {
+		t, err := scanTurn(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListTurnsSinceID(ctx context.Context, sinceTurnID int64, limit int) ([]Turn, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.rdb.QueryContext(ctx, `SELECT `+turnCols+` FROM turns WHERE id > ? ORDER BY id ASC LIMIT ?`, sinceTurnID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Turn
+	for rows.Next() {
+		t, err := scanTurn(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AppendTranscript(ctx context.Context, item TranscriptItem) (int64, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if item.CreatedAt == 0 {
+		item.CreatedAt = nowMS()
+	}
+	var exitCode sql.NullInt64
+	if item.ExitCode != nil {
+		exitCode = sql.NullInt64{Int64: int64(*item.ExitCode), Valid: true}
+	}
+	res, err := s.wdb.ExecContext(ctx, `
+		INSERT INTO transcript_items(turn_id, agent_id, item_seq, kind, tool_name, exit_code, content_text, raw_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		item.TurnID, item.AgentID, item.ItemSeq, item.Kind, nullStr(item.ToolName),
+		exitCode, item.ContentText, nullStr(item.RawJSON), item.CreatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (s *Store) GetTranscriptItems(ctx context.Context, turnID int64) ([]TranscriptItem, error) {
+	rows, err := s.rdb.QueryContext(ctx, `
+		SELECT id, turn_id, agent_id, item_seq, kind, tool_name, exit_code, content_text, raw_json, created_at
+		FROM transcript_items WHERE turn_id = ? ORDER BY item_seq ASC, id ASC`, turnID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TranscriptItem
+	for rows.Next() {
+		var it TranscriptItem
+		var tn, raw sql.NullString
+		var ec sql.NullInt64
+		if err := rows.Scan(&it.ID, &it.TurnID, &it.AgentID, &it.ItemSeq, &it.Kind, &tn, &ec, &it.ContentText, &raw, &it.CreatedAt); err != nil {
+			return nil, err
+		}
+		it.ToolName = tn.String
+		it.RawJSON = raw.String
+		if ec.Valid {
+			v := int(ec.Int64)
+			it.ExitCode = &v
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetTranscriptItemByID(ctx context.Context, itemID int64) (*TranscriptItem, error) {
+	var it TranscriptItem
+	var tn, raw sql.NullString
+	var ec sql.NullInt64
+	err := s.rdb.QueryRowContext(ctx, `
+		SELECT id, turn_id, agent_id, item_seq, kind, tool_name, exit_code, content_text, raw_json, created_at
+		FROM transcript_items WHERE id = ?`, itemID).
+		Scan(&it.ID, &it.TurnID, &it.AgentID, &it.ItemSeq, &it.Kind, &tn, &ec, &it.ContentText, &raw, &it.CreatedAt)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	it.ToolName = tn.String
+	it.RawJSON = raw.String
+	if ec.Valid {
+		v := int(ec.Int64)
+		it.ExitCode = &v
+	}
+	return &it, nil
+}
+
+func (s *Store) SearchTranscript(ctx context.Context, agentID, query string, limit int) ([]TranscriptItem, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	// Quote user query safely for FTS5 phrase/token matching if it contains punctuation.
+	ftsQuery := query
+	if strings.ContainsAny(query, `":-*^()`) {
+		ftsQuery = `"` + strings.ReplaceAll(query, `"`, `""`) + `"`
+	}
+	q := `
+		SELECT ti.id, ti.turn_id, ti.agent_id, ti.item_seq, ti.kind, ti.tool_name, ti.exit_code, ti.content_text, ti.raw_json, ti.created_at
+		FROM transcript_fts f
+		JOIN transcript_items ti ON ti.id = f.rowid
+		WHERE transcript_fts MATCH ?`
+	args := []any{ftsQuery}
+	if agentID != "" && agentID != "*" {
+		q += ` AND ti.agent_id = ?`
+		args = append(args, agentID)
+	}
+	q += ` ORDER BY ti.id DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.rdb.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("fts search: %w", err)
+	}
+	defer rows.Close()
+	var out []TranscriptItem
+	for rows.Next() {
+		var it TranscriptItem
+		var tn, raw sql.NullString
+		var ec sql.NullInt64
+		if err := rows.Scan(&it.ID, &it.TurnID, &it.AgentID, &it.ItemSeq, &it.Kind, &tn, &ec, &it.ContentText, &raw, &it.CreatedAt); err != nil {
+			return nil, err
+		}
+		it.ToolName = tn.String
+		it.RawJSON = raw.String
+		if ec.Valid {
+			v := int(ec.Int64)
+			it.ExitCode = &v
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) RecordFileTouch(ctx context.Context, turnID int64, agentID, filePath, op string) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	_, err := s.wdb.ExecContext(ctx,
+		`INSERT INTO file_touches(turn_id, agent_id, file_path, op, created_at) VALUES (?, ?, ?, ?, ?)`,
+		turnID, agentID, filePath, op, nowMS())
+	return err
+}
+
+func (s *Store) QueryFileTouches(ctx context.Context, filePath string, limit int) ([]FileTouch, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.rdb.QueryContext(ctx, `
+		SELECT id, turn_id, agent_id, file_path, op, created_at
+		FROM file_touches WHERE file_path = ? ORDER BY turn_id DESC, id DESC LIMIT ?`, filePath, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FileTouch
+	for rows.Next() {
+		var ft FileTouch
+		if err := rows.Scan(&ft.ID, &ft.TurnID, &ft.AgentID, &ft.FilePath, &ft.Op, &ft.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, ft)
+	}
+	return out, rows.Err()
+}
