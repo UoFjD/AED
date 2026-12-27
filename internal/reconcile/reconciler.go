@@ -1,0 +1,1097 @@
+package reconcile
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/aed-runtime/aed/internal/config"
+	"github.com/aed-runtime/aed/internal/hub"
+	"github.com/aed-runtime/aed/internal/store"
+)
+
+type TurnInput struct {
+	TurnID       int64
+	AgentID      string
+	TurnNumber   int
+	StartSeq     int64
+	TriggerSeqs  []int64
+	InheritedTTL int
+	Prompt       string
+	OnUpdate     func(any)
+}
+
+type TurnOutput struct {
+	TurnID       int64
+	AgentID      string
+	StopReason   string
+	AgentText    string
+	InputTokens  int
+	CachedTokens int
+	OutputTokens int
+	FileTouches  []string
+}
+
+type TurnRunner interface {
+	RunTurn(ctx context.Context, in TurnInput) (*TurnOutput, error)
+	CancelTurn(ctx context.Context, agentID string) error
+}
+
+type GitSampler func(ctx context.Context, agent store.Agent) (*store.GitAnchor, error)
+
+type activeTurnState struct {
+	turnID   int64
+	startSeq int64
+	ttl      int
+	cancel   context.CancelFunc
+}
+
+type pendingDebounce struct {
+	firstSeen  time.Time
+	timer      *time.Timer
+	fast       bool
+	lastMaxSeq int64
+}
+
+type humanPromptReq struct {
+	text     string
+	eventSeq int64
+	onUpdate func(any)
+	done     chan humanPromptResp
+}
+
+type humanPromptResp struct {
+	out *TurnOutput
+	err error
+}
+
+type Reconciler struct {
+	cfg        *config.Config
+	store      *store.Store
+	hub        *hub.Hub
+	runner     TurnRunner
+	gitSampler GitSampler
+
+	baseCtx context.Context
+	cancel  context.CancelFunc
+	trigger chan struct{}
+	wg      sync.WaitGroup
+
+	mu                 sync.Mutex
+	flatlined          bool
+	activeTurns        map[string]*activeTurnState
+	debounces          map[string]*pendingDebounce
+	ttlAlerted         map[int64]bool
+	recoveryNotice     map[string]int64
+	humanQueue         []*humanPromptReq
+	deadlockTimer      *time.Timer
+	deadlockAlertedSig string
+	deadlockDelay      time.Duration
+	fastDelay          time.Duration
+	maxWaitCap         time.Duration
+	onAgentExpired     func(ctx context.Context, agent store.Agent)
+}
+
+func New(cfg *config.Config, st *store.Store, hb *hub.Hub, runner TurnRunner, gitSampler GitSampler) *Reconciler {
+	r := &Reconciler{
+		cfg:            cfg,
+		store:          st,
+		hub:            hb,
+		runner:         runner,
+		gitSampler:     gitSampler,
+		trigger:        make(chan struct{}, 1),
+		activeTurns:    make(map[string]*activeTurnState),
+		debounces:      make(map[string]*pendingDebounce),
+		ttlAlerted:     make(map[int64]bool),
+		recoveryNotice: make(map[string]int64),
+		deadlockDelay:  2 * time.Second,
+		fastDelay:      50 * time.Millisecond,
+		maxWaitCap:     2000 * time.Millisecond,
+	}
+	hb.OnIngressEvent(func(ev store.Event) {
+		r.TriggerReconcile()
+	})
+	return r
+}
+
+func (r *Reconciler) SetOnAgentExpired(fn func(ctx context.Context, agent store.Agent)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.onAgentExpired = fn
+}
+
+func (r *Reconciler) SetRecoveryNotice(agentID string, prevTurn int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.recoveryNotice[agentID] = prevTurn
+}
+
+func (r *Reconciler) Start(ctx context.Context) {
+	r.baseCtx, r.cancel = context.WithCancel(ctx)
+	r.wg.Add(1)
+	go r.loop()
+	r.TriggerReconcile()
+}
+
+func (r *Reconciler) Stop() {
+	if r.cancel != nil {
+		r.cancel()
+	}
+	r.mu.Lock()
+	for id, db := range r.debounces {
+		db.timer.Stop()
+		delete(r.debounces, id)
+	}
+	if r.deadlockTimer != nil {
+		r.deadlockTimer.Stop()
+		r.deadlockTimer = nil
+	}
+	for _, at := range r.activeTurns {
+		at.cancel()
+	}
+	r.mu.Unlock()
+	r.wg.Wait()
+}
+
+func (r *Reconciler) TriggerReconcile() {
+	select {
+	case r.trigger <- struct{}{}:
+	default:
+	}
+}
+
+func (r *Reconciler) IsFlatlined() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.flatlined
+}
+
+func (r *Reconciler) ActiveTurn(agentID string) (turnID int64, startSeq int64, ttl int, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	at, exists := r.activeTurns[agentID]
+	if !exists {
+		return 0, 0, 0, false
+	}
+	return at.turnID, at.startSeq, at.ttl, true
+}
+
+func (r *Reconciler) Shock(ctx context.Context, agentID, msg string) error {
+	if _, err := r.store.GetAgent(ctx, agentID); err != nil {
+		return err
+	}
+	payload, _ := json.Marshal(map[string]string{"shock": msg})
+	_, err := r.hub.Ingress(ctx, hub.IngressRequest{
+		Topic:           "inbox/" + agentID,
+		EffectiveTarget: agentID,
+		Sender:          "human:shock",
+		PayloadJSON:     string(payload),
+	})
+	return err
+}
+
+func (r *Reconciler) Flatline(ctx context.Context) error {
+	r.mu.Lock()
+	r.flatlined = true
+	for id, db := range r.debounces {
+		db.timer.Stop()
+		delete(r.debounces, id)
+	}
+	if r.deadlockTimer != nil {
+		r.deadlockTimer.Stop()
+		r.deadlockTimer = nil
+	}
+	var runningIDs []string
+	for id, at := range r.activeTurns {
+		runningIDs = append(runningIDs, id)
+		at.cancel()
+	}
+	r.mu.Unlock()
+
+	for _, id := range runningIDs {
+		if r.runner != nil {
+			_ = r.runner.CancelTurn(ctx, id)
+		}
+	}
+	ttl := 0
+	_, _ = r.hub.Ingress(ctx, hub.IngressRequest{
+		Topic:        "irq/critical/flatline",
+		Sender:       "human:cli",
+		GroundingTTL: &ttl,
+		PayloadJSON:  `{"flatlined":true}`,
+	})
+	return nil
+}
+
+func (r *Reconciler) Resume(ctx context.Context) error {
+	r.mu.Lock()
+	r.flatlined = false
+	r.deadlockAlertedSig = ""
+	r.mu.Unlock()
+	r.TriggerReconcile()
+	return nil
+}
+
+func (r *Reconciler) CancelMasterTurn(ctx context.Context) error {
+	lease, err := r.store.GetLease(ctx, "role/master")
+	if err != nil || lease.Holder == "" {
+		return fmt.Errorf("no active master")
+	}
+	r.mu.Lock()
+	at, running := r.activeTurns[lease.Holder]
+	if running {
+		at.cancel()
+	}
+	r.mu.Unlock()
+	if running && r.runner != nil {
+		return r.runner.CancelTurn(ctx, lease.Holder)
+	}
+	return nil
+}
+
+func (r *Reconciler) QueueHumanPrompt(ctx context.Context, text string, onUpdate func(any)) (*TurnOutput, error) {
+	payload, _ := json.Marshal(map[string]string{"prompt": text})
+	res, err := r.hub.Ingress(ctx, hub.IngressRequest{
+		Topic:       "inbox/master",
+		Sender:      "human:acp",
+		PayloadJSON: string(payload),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	req := &humanPromptReq{
+		text:     text,
+		eventSeq: res.Event.Seq,
+		onUpdate: onUpdate,
+		done:     make(chan humanPromptResp, 1),
+	}
+	r.mu.Lock()
+	r.humanQueue = append(r.humanQueue, req)
+	r.mu.Unlock()
+	r.TriggerReconcile()
+
+	select {
+	case resp := <-req.done:
+		return resp.out, resp.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (r *Reconciler) loop() {
+	defer r.wg.Done()
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.baseCtx.Done():
+			return
+		case <-r.trigger:
+			r.reconcileOnce()
+		case <-ticker.C:
+			r.reconcileOnce()
+		}
+	}
+}
+
+type wakeCandidate struct {
+	agent       store.Agent
+	wakeType    string
+	waitID      string
+	events      []store.Event
+	fast        bool
+	timeoutWait bool
+	humanReq    *humanPromptReq
+}
+
+func (r *Reconciler) reconcileOnce() {
+	ctx := r.baseCtx
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+
+	r.mu.Lock()
+	if r.flatlined {
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+
+	now := time.Now().UnixMilli()
+
+	// 1. Expire TTL leases
+	if expired, err := r.store.ExpireLeases(ctx, now); err == nil {
+		ttl0 := 0
+		for _, l := range expired {
+			p, _ := json.Marshal(map[string]any{"resource": l.Resource, "previous_holder": l.Holder, "epoch": l.Epoch})
+			_, _ = r.hub.Ingress(ctx, hub.IngressRequest{
+				Topic:        "sys/lease/" + l.Resource + "/expired",
+				Sender:       "sys:kernel",
+				GroundingTTL: &ttl0,
+				PayloadJSON:  string(p),
+			})
+		}
+	}
+
+	agents, err := r.store.ListAgents(ctx)
+	if err != nil {
+		return
+	}
+
+	// Expire temporary spawned agents
+	for _, ag := range agents {
+		if ag.State != "stopped" && ag.ExpiresAt != nil && *ag.ExpiresAt <= now {
+			r.mu.Lock()
+			_, running := r.activeTurns[ag.ID]
+			cb := r.onAgentExpired
+			r.mu.Unlock()
+			if !running {
+				_ = r.store.UpdateAgentState(ctx, ag.ID, "stopped")
+				if cb != nil {
+					cb(ctx, ag)
+				}
+			}
+		}
+	}
+
+	masterID := ""
+	if lease, err := r.store.GetLease(ctx, "role/master"); err == nil {
+		masterID = lease.Holder
+	}
+
+	anyRunning := false
+	for _, ag := range agents {
+		if ag.State == "stopped" || ag.State == "fault" {
+			continue
+		}
+		r.mu.Lock()
+		_, running := r.activeTurns[ag.ID]
+		r.mu.Unlock()
+		if running || ag.State == "running" {
+			anyRunning = true
+			continue
+		}
+		if ag.TurnsUsed >= ag.MaxTurns {
+			_ = r.store.UpdateAgentState(ctx, ag.ID, "stopped")
+			continue
+		}
+
+		// Priority 1: Queued human prompt for current Master
+		if ag.ID == masterID {
+			r.mu.Lock()
+			var hreq *humanPromptReq
+			if len(r.humanQueue) > 0 {
+				hreq = r.humanQueue[0]
+				r.humanQueue = r.humanQueue[1:]
+			}
+			r.mu.Unlock()
+			if hreq != nil {
+				r.launchTurn(wakeCandidate{
+					agent:    ag,
+					wakeType: "human_prompt",
+					fast:     true,
+					humanReq: hreq,
+				})
+				anyRunning = true
+				continue
+			}
+		}
+
+		// Priority 2 & 3: Evaluate await predicates and wake subscriptions
+		cand := r.evaluateAgent(ctx, ag, now)
+		if cand != nil {
+			r.scheduleDebounce(*cand)
+		}
+	}
+
+	// Quiescent Deadlock Check (PRD §6.4)
+	r.checkDeadlock(ctx, anyRunning)
+}
+
+func (r *Reconciler) evaluateAgent(ctx context.Context, ag store.Agent, now int64) *wakeCandidate {
+	// Check armed waits first (not masked by mask_non_irq)
+	waits, err := r.store.ListArmedWaits(ctx, ag.ID)
+	if err == nil && len(waits) > 0 {
+		w := waits[0]
+		matched, evs, timedOut := r.evalWaitPredicate(ctx, w, now)
+		if matched {
+			wt := "await_triggered"
+			if timedOut {
+				wt = "await_timeout"
+			}
+			return &wakeCandidate{
+				agent:       ag,
+				wakeType:    wt,
+				waitID:      w.ID,
+				events:      evs,
+				fast:        true,
+				timeoutWait: timedOut,
+			}
+		}
+	}
+
+	// Check wake subscriptions and effective_target == ag.ID
+	subs, err := r.store.ListSubscriptions(ctx, ag.ID)
+	if err != nil {
+		return nil
+	}
+	evs, err := r.store.ListEventsSince(ctx, "#", ag.LastWakeEvalSeq, 200)
+	if err != nil || len(evs) == 0 {
+		return nil
+	}
+
+	// Exclude events already delivered in wake frames (e.g. NMI during masked section)
+	delivered := r.loadDeliveredSet(ctx, ag.ID, ag.LastWakeEvalSeq)
+
+	var matched []store.Event
+	fast := false
+	for _, ev := range evs {
+		if delivered[ev.Seq] {
+			continue
+		}
+		if ev.Sender == "agent:"+ag.ID {
+			continue
+		}
+		isNMI := config.TopicMatch("irq/critical/#", ev.Topic)
+		if ag.MaskNonIRQ && !isNMI {
+			continue
+		}
+
+		hit := ev.EffectiveTarget == ag.ID
+		if !hit {
+			for _, sub := range subs {
+				if sub.Wake && config.TopicMatch(sub.TopicFilter, ev.Topic) {
+					hit = true
+					break
+				}
+			}
+		}
+		if !hit {
+			continue
+		}
+
+		if ev.GroundingTTL <= 0 {
+			// Grounding TTL exhausted: suppress wakeup and emit one-shot irq/warn/ttl_exhausted
+			if strings.HasPrefix(ev.Sender, "agent:") {
+				r.emitTTLExhaustedOnce(ctx, ev, ag.ID)
+			}
+			continue
+		}
+
+		matched = append(matched, ev)
+		if isNMI || ev.EffectiveTarget == ag.ID || ev.Topic == "inbox/"+ag.ID || ev.Topic == "inbox/master" {
+			fast = true
+		}
+	}
+
+	if len(matched) == 0 {
+		return nil
+	}
+	return &wakeCandidate{
+		agent:    ag,
+		wakeType: "subscription",
+		events:   matched,
+		fast:     fast,
+	}
+}
+
+func (r *Reconciler) loadDeliveredSet(ctx context.Context, agentID string, sinceSeq int64) map[int64]bool {
+	// We check via store's ListInboxEvents complement or direct helper:
+	// Actually, we can simply track delivered seqs via Store? Let's keep a lightweight query in store or memory.
+	// Since store records wake_delivered, we use our in-memory cache + store's RecordWakeDelivered.
+	// Wait: let's add a clean helper check in-memory? Even better: we already track wake_delivered in SQLite
+	// across restarts, let's check via store! For now we keep a helper map on Reconciler or query store.
+	return r.deliveredSince(ctx, agentID, sinceSeq)
+}
+
+func (r *Reconciler) deliveredSince(ctx context.Context, agentID string, sinceSeq int64) map[int64]bool {
+	res := make(map[int64]bool)
+	turns, err := r.store.ListTurns(ctx, agentID, 20)
+	if err != nil {
+		return res
+	}
+	for _, t := range turns {
+		for _, seq := range t.TriggerSeqs {
+			if seq > sinceSeq {
+				res[seq] = true
+			}
+		}
+	}
+	return res
+}
+
+func (r *Reconciler) evalWaitPredicate(ctx context.Context, w store.Wait, now int64) (matched bool, evs []store.Event, timedOut bool) {
+	if w.DeadlineMS != nil && now >= *w.DeadlineMS {
+		return true, nil, true
+	}
+
+	sinceEvs, err := r.store.ListEventsSince(ctx, "#", w.ArmedAtSeq, 200)
+	if err != nil {
+		return false, nil, false
+	}
+
+	hasAny := len(w.AnyFilters) > 0
+	hasAll := len(w.AllFilters) > 0
+	hasObl := len(w.ObligationIDs) > 0
+	if !hasAny && !hasAll && !hasObl {
+		return false, nil, false
+	}
+
+	seenSeq := map[int64]bool{}
+	var collected []store.Event
+	addEv := func(ev store.Event) {
+		if !seenSeq[ev.Seq] {
+			seenSeq[ev.Seq] = true
+			collected = append(collected, ev)
+		}
+	}
+
+	// Clause 1: any_filters
+	if hasAny {
+		anyHit := false
+		for _, ev := range sinceEvs {
+			if ev.GroundingTTL <= 0 || ev.Sender == "agent:"+w.AgentID {
+				continue
+			}
+			for _, f := range w.AnyFilters {
+				if config.TopicMatch(f, ev.Topic) {
+					anyHit = true
+					addEv(ev)
+					break
+				}
+			}
+		}
+		if !anyHit {
+			return false, nil, false
+		}
+	}
+
+	// Clause 2: all_filters
+	if hasAll {
+		for _, f := range w.AllFilters {
+			fHit := false
+			for _, ev := range sinceEvs {
+				if ev.GroundingTTL <= 0 || ev.Sender == "agent:"+w.AgentID {
+					continue
+				}
+				if config.TopicMatch(f, ev.Topic) {
+					fHit = true
+					addEv(ev)
+				}
+			}
+			if !fHit {
+				return false, nil, false
+			}
+		}
+	}
+
+	// Clause 3: obligations all terminal
+	if hasObl {
+		for _, oid := range w.ObligationIDs {
+			o, err := r.store.GetObligation(ctx, oid)
+			if err != nil {
+				return false, nil, false
+			}
+			if o.Status != "resolved" && o.Status != "blocked" && o.Status != "cancelled" {
+				return false, nil, false
+			}
+			// Collect corresponding obligation events if present
+			for _, ev := range sinceEvs {
+				if ev.Topic == "sys/obligation/"+oid {
+					addEv(ev)
+				}
+			}
+		}
+	}
+
+	sort.Slice(collected, func(i, j int) bool { return collected[i].Seq < collected[j].Seq })
+	return true, collected, false
+}
+
+func (r *Reconciler) emitTTLExhaustedOnce(ctx context.Context, ev store.Event, targetAgent string) {
+	r.mu.Lock()
+	if r.ttlAlerted[ev.Seq] {
+		r.mu.Unlock()
+		return
+	}
+	r.ttlAlerted[ev.Seq] = true
+	r.mu.Unlock()
+
+	p, _ := json.Marshal(map[string]any{
+		"exhausted_seq": ev.Seq,
+		"topic":         ev.Topic,
+		"sender":        ev.Sender,
+		"suppressed":    targetAgent,
+	})
+	ttl0 := 0
+	_, _ = r.hub.Ingress(ctx, hub.IngressRequest{
+		Topic:        "irq/warn/ttl_exhausted",
+		Sender:       "sys:kernel",
+		GroundingTTL: &ttl0,
+		PayloadJSON:  string(p),
+	})
+}
+
+func (r *Reconciler) scheduleDebounce(cand wakeCandidate) {
+	agentID := cand.agent.ID
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.flatlined {
+		return
+	}
+	if _, running := r.activeTurns[agentID]; running {
+		return
+	}
+
+	delay := time.Duration(r.cfg.Instance.WakeDebounceMS) * time.Millisecond
+	if delay <= 0 {
+		delay = 500 * time.Millisecond
+	}
+	if cand.fast {
+		delay = r.fastDelay
+	}
+
+	var maxSeq int64
+	for _, ev := range cand.events {
+		if ev.Seq > maxSeq {
+			maxSeq = ev.Seq
+		}
+	}
+
+	now := time.Now()
+	if existing, ok := r.debounces[agentID]; ok {
+		// Upgrade to fast if needed
+		if cand.fast && !existing.fast {
+			existing.fast = true
+			existing.lastMaxSeq = maxSeq
+			existing.timer.Reset(r.fastDelay)
+			return
+		}
+		// Do not reset debounce timer if no newer events have arrived since last schedule
+		if maxSeq <= existing.lastMaxSeq {
+			return
+		}
+		existing.lastMaxSeq = maxSeq
+		elapsed := now.Sub(existing.firstSeen)
+		remCap := r.maxWaitCap - elapsed
+		if remCap <= 0 {
+			return
+		}
+		nextDelay := delay
+		if nextDelay > remCap {
+			nextDelay = remCap
+		}
+		existing.timer.Reset(nextDelay)
+		return
+	}
+
+	db := &pendingDebounce{
+		firstSeen:  now,
+		fast:       cand.fast,
+		lastMaxSeq: maxSeq,
+	}
+	db.timer = time.AfterFunc(delay, func() {
+		r.fireDebounce(agentID)
+	})
+	r.debounces[agentID] = db
+}
+
+func (r *Reconciler) fireDebounce(agentID string) {
+	ctx := r.baseCtx
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+	r.mu.Lock()
+	delete(r.debounces, agentID)
+	if r.flatlined {
+		r.mu.Unlock()
+		return
+	}
+	if _, running := r.activeTurns[agentID]; running {
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+
+	ag, err := r.store.GetAgent(ctx, agentID)
+	if err != nil || ag.State != "idle" || ag.TurnsUsed >= ag.MaxTurns {
+		return
+	}
+	cand := r.evaluateAgent(ctx, *ag, time.Now().UnixMilli())
+	if cand == nil {
+		return
+	}
+	r.launchTurn(*cand)
+}
+
+func (r *Reconciler) launchTurn(cand wakeCandidate) {
+	ctx := r.baseCtx
+	ag := cand.agent
+
+	// Cancel deadlock timer while any turn is active
+	r.mu.Lock()
+	if r.flatlined {
+		r.mu.Unlock()
+		if cand.humanReq != nil {
+			cand.humanReq.done <- humanPromptResp{err: fmt.Errorf("instance is flatlined")}
+		}
+		return
+	}
+	if _, running := r.activeTurns[ag.ID]; running {
+		r.mu.Unlock()
+		return
+	}
+	if r.deadlockTimer != nil {
+		r.deadlockTimer.Stop()
+		r.deadlockTimer = nil
+	}
+	// Cancel any pending debounce for this agent
+	if db, ok := r.debounces[ag.ID]; ok {
+		db.timer.Stop()
+		delete(r.debounces, ag.ID)
+	}
+	turnCtx, turnCancel := context.WithCancel(ctx)
+	at := &activeTurnState{cancel: turnCancel}
+	r.activeTurns[ag.ID] = at
+	recoveryPrev := r.recoveryNotice[ag.ID]
+	delete(r.recoveryNotice, ag.ID)
+	r.mu.Unlock()
+
+	// Determine inherited TTL & trigger seqs
+	var trigSeqs []int64
+	inheritedTTL := 0
+	var maxEvSeq int64
+	for _, ev := range cand.events {
+		trigSeqs = append(trigSeqs, ev.Seq)
+		if ev.GroundingTTL > inheritedTTL {
+			inheritedTTL = ev.GroundingTTL
+		}
+		if ev.Seq > maxEvSeq {
+			maxEvSeq = ev.Seq
+		}
+	}
+	if cand.humanReq != nil {
+		inheritedTTL = r.cfg.Instance.MaxGroundingTTL
+		if cand.humanReq.eventSeq > 0 {
+			trigSeqs = append(trigSeqs, cand.humanReq.eventSeq)
+			if cand.humanReq.eventSeq > maxEvSeq {
+				maxEvSeq = cand.humanReq.eventSeq
+			}
+		}
+	} else if cand.timeoutWait {
+		if inheritedTTL == 0 {
+			inheritedTTL = 1
+		}
+		// Reset mask_non_irq on await timeout per PRD §5.2
+		_ = r.store.UpdateAgentMask(ctx, ag.ID, false)
+	} else if cand.wakeType == "await_triggered" && inheritedTTL == 0 {
+		inheritedTTL = 1
+	}
+
+	// Trigger wait if applicable
+	if cand.waitID != "" {
+		trigBy := `"timeout"`
+		if !cand.timeoutWait {
+			b, _ := json.Marshal(trigSeqs)
+			trigBy = string(b)
+		}
+		_ = r.store.TriggerWait(ctx, cand.waitID, trigBy)
+	}
+
+	// Commit wake delivery & advance last_wake_eval_seq (only when !mask_non_irq!)
+	_ = r.store.RecordWakeDelivered(ctx, ag.ID, trigSeqs)
+	if !ag.MaskNonIRQ && maxEvSeq > 0 {
+		_ = r.store.UpdateAgentCursors(ctx, ag.ID, &maxEvSeq, nil)
+	}
+
+	seqNow, _ := r.store.LatestSeq(ctx)
+	var gitStart *store.GitAnchor
+	if r.gitSampler != nil {
+		gitStart, _ = r.gitSampler(ctx, ag)
+	}
+
+	turn, err := r.store.StartTurn(ctx, ag.ID, trigSeqs, inheritedTTL, gitStart)
+	if err != nil {
+		r.mu.Lock()
+		delete(r.activeTurns, ag.ID)
+		r.mu.Unlock()
+		turnCancel()
+		if cand.humanReq != nil {
+			cand.humanReq.done <- humanPromptResp{err: err}
+		}
+		return
+	}
+
+	r.mu.Lock()
+	at.turnID = turn.ID
+	at.startSeq = seqNow
+	at.ttl = inheritedTTL
+	r.mu.Unlock()
+
+	_ = r.store.UpdateAgentState(ctx, ag.ID, "running")
+	r.publishState(ag.ID, "running", turn.ID, ag.ContextTokensEst)
+
+	// Gather kernel frame context
+	activeObls := r.activeObligationsFor(ctx, ag.ID)
+	activeLeases, _ := r.store.ListActiveLeases(ctx, ag.ID)
+	unreadPassive, _ := r.store.CountUnreadInbox(ctx, ag.ID)
+
+	instructions := ""
+	if ac, ok := r.cfg.Agents[ag.ID]; ok {
+		instructions = ac.Instructions
+	}
+	humanPromptText := ""
+	var onUpdate func(any)
+	if cand.humanReq != nil {
+		humanPromptText = cand.humanReq.text
+		onUpdate = cand.humanReq.onUpdate
+	}
+
+	turnNumber := ag.TurnsUsed + 1
+	prompt := renderKernelFrame(frameData{
+		Agent:            ag,
+		Instructions:     instructions,
+		TurnNumber:       turnNumber,
+		SeqNow:           seqNow,
+		InheritedTTL:     inheritedTTL,
+		MaxTTL:           r.cfg.Instance.MaxGroundingTTL,
+		Git:              gitStart,
+		WakeType:         cand.wakeType,
+		WaitID:           cand.waitID,
+		Events:           cand.events,
+		HumanPrompt:      humanPromptText,
+		ActiveObls:       activeObls,
+		ActiveLeases:     activeLeases,
+		UnreadPassive:    unreadPassive,
+		RecoveryFromTurn: recoveryPrev,
+	})
+
+	_, _ = r.store.AppendTranscript(ctx, store.TranscriptItem{
+		TurnID:      turn.ID,
+		AgentID:     ag.ID,
+		ItemSeq:     0,
+		Kind:        "kernel_frame",
+		ContentText: prompt,
+	})
+	if humanPromptText != "" {
+		_, _ = r.store.AppendTranscript(ctx, store.TranscriptItem{
+			TurnID:      turn.ID,
+			AgentID:     ag.ID,
+			ItemSeq:     1,
+			Kind:        "user_text",
+			ContentText: humanPromptText,
+		})
+	}
+
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		defer turnCancel()
+
+		var out *TurnOutput
+		var runErr error
+		if r.runner != nil {
+			out, runErr = r.runner.RunTurn(turnCtx, TurnInput{
+				TurnID:       turn.ID,
+				AgentID:      ag.ID,
+				TurnNumber:   turnNumber,
+				StartSeq:     seqNow,
+				TriggerSeqs:  trigSeqs,
+				InheritedTTL: inheritedTTL,
+				Prompt:       prompt,
+				OnUpdate:     onUpdate,
+			})
+		} else {
+			out = &TurnOutput{StopReason: "end_turn"}
+		}
+		if out == nil {
+			out = &TurnOutput{TurnID: turn.ID, AgentID: ag.ID}
+		}
+		out.TurnID = turn.ID
+		out.AgentID = ag.ID
+		if runErr != nil && out.StopReason == "" {
+			if turnCtx.Err() != nil {
+				out.StopReason = "cancelled"
+			} else {
+				out.StopReason = "error"
+			}
+		}
+		if out.StopReason == "" {
+			out.StopReason = "end_turn"
+		}
+
+		// OnTurnEnd: sample git, record turn end, RAII release turn leases, publish turn_done, re-reconcile
+		endCtx := context.Background()
+		var gitEnd *store.GitAnchor
+		if r.gitSampler != nil {
+			gitEnd, _ = r.gitSampler(endCtx, ag)
+		}
+		_ = r.store.EndTurn(endCtx, turn.ID, gitEnd, out.InputTokens, out.CachedTokens, out.OutputTokens, out.StopReason)
+		estTok := out.InputTokens + out.OutputTokens
+		_ = r.store.AdjustAgentTurns(endCtx, ag.ID, 1, 0, &estTok)
+		_, _ = r.store.ReleaseTurnLeases(endCtx, ag.ID)
+
+		// Refresh agent to check state (could have transitioned to fault or hit max_turns)
+		nextState := "idle"
+		if latest, err := r.store.GetAgent(endCtx, ag.ID); err == nil {
+			if latest.State == "fault" || latest.State == "stopped" {
+				nextState = latest.State
+			} else if latest.TurnsUsed >= latest.MaxTurns {
+				nextState = "stopped"
+			}
+		}
+		_ = r.store.UpdateAgentState(endCtx, ag.ID, nextState)
+		r.publishState(ag.ID, nextState, turn.ID, estTok)
+
+		donePayload, _ := json.Marshal(map[string]any{
+			"turn_id":     turn.ID,
+			"stop_reason": out.StopReason,
+			"git_anchor":  gitEnd,
+		})
+		ttl0 := 0
+		_, _ = r.hub.Ingress(endCtx, hub.IngressRequest{
+			Topic:           "sys/agent/" + ag.ID + "/turn_done",
+			Sender:          "sys:kernel",
+			CausationTurnID: &turn.ID,
+			GroundingTTL:    &ttl0,
+			GitAnchor:       gitEnd,
+			PayloadJSON:     string(donePayload),
+		})
+
+		r.mu.Lock()
+		delete(r.activeTurns, ag.ID)
+		r.mu.Unlock()
+
+		if cand.humanReq != nil {
+			cand.humanReq.done <- humanPromptResp{out: out, err: runErr}
+		}
+
+		// Critical: immediately re-run Reconcile() to catch level-triggered events arriving mid-turn!
+		r.TriggerReconcile()
+	}()
+}
+
+func (r *Reconciler) activeObligationsFor(ctx context.Context, agentID string) []store.Obligation {
+	all, err := r.store.ListObligations(ctx, "", "")
+	if err != nil {
+		return nil
+	}
+	var out []store.Obligation
+	for _, o := range all {
+		if (o.Status == "open" || o.Status == "claimed") && (o.Assignee == agentID || o.Issuer == agentID) {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+func (r *Reconciler) publishState(agentID, state string, turnID int64, ctxTokens int) {
+	b, _ := json.Marshal(map[string]any{
+		"agent":              agentID,
+		"state":              state,
+		"turn_id":            turnID,
+		"context_tokens_est": ctxTokens,
+	})
+	_ = r.hub.PublishStateRetained(agentID, b)
+}
+
+func (r *Reconciler) checkDeadlock(ctx context.Context, anyRunning bool) {
+	r.mu.Lock()
+	pendingDebounces := len(r.debounces)
+	pendingHumans := len(r.humanQueue)
+	activeCount := len(r.activeTurns)
+	flat := r.flatlined
+	r.mu.Unlock()
+
+	if flat || anyRunning || activeCount > 0 || pendingDebounces > 0 || pendingHumans > 0 {
+		r.cancelDeadlockTimer()
+		return
+	}
+
+	// Any armed waits still waiting on external topics or unexpired deadlines?
+	armedWaits, err := r.store.ListArmedWaits(ctx, "")
+	if err == nil && len(armedWaits) > 0 {
+		r.cancelDeadlockTimer()
+		return
+	}
+
+	count, ids, err := r.store.CountOpenObligations(ctx)
+	if err != nil || count == 0 {
+		r.cancelDeadlockTimer()
+		r.mu.Lock()
+		r.deadlockAlertedSig = ""
+		r.mu.Unlock()
+		return
+	}
+
+	sig := strings.Join(ids, ",")
+	r.mu.Lock()
+	if r.deadlockAlertedSig == sig || r.deadlockTimer != nil {
+		r.mu.Unlock()
+		return
+	}
+	delay := r.deadlockDelay
+	r.deadlockTimer = time.AfterFunc(delay, func() {
+		r.confirmAndEmitDeadlock(sig, ids)
+	})
+	r.mu.Unlock()
+}
+
+func (r *Reconciler) cancelDeadlockTimer() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.deadlockTimer != nil {
+		r.deadlockTimer.Stop()
+		r.deadlockTimer = nil
+	}
+}
+
+func (r *Reconciler) confirmAndEmitDeadlock(sig string, ids []string) {
+	ctx := r.baseCtx
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+
+	r.mu.Lock()
+	r.deadlockTimer = nil
+	if r.flatlined || len(r.activeTurns) > 0 || len(r.debounces) > 0 || len(r.humanQueue) > 0 || r.deadlockAlertedSig == sig {
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+
+	if armedWaits, err := r.store.ListArmedWaits(ctx, ""); err == nil && len(armedWaits) > 0 {
+		return
+	}
+	count, curIDs, err := r.store.CountOpenObligations(ctx)
+	if err != nil || count == 0 || strings.Join(curIDs, ",") != sig {
+		return
+	}
+
+	r.mu.Lock()
+	r.deadlockAlertedSig = sig
+	r.mu.Unlock()
+
+	masterID := ""
+	if lease, err := r.store.GetLease(ctx, "role/master"); err == nil {
+		masterID = lease.Holder
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"reason":             "quiescent_deadlock",
+		"orphan_obligations": ids,
+	})
+	ttl := 2
+	_, _ = r.hub.Ingress(ctx, hub.IngressRequest{
+		Topic:           "irq/critical/quiescent_deadlock",
+		EffectiveTarget: masterID,
+		Sender:          "sys:kernel",
+		GroundingTTL:    &ttl,
+		PayloadJSON:     string(payload),
+	})
+}
