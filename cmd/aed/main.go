@@ -133,7 +133,7 @@ func ensureRunning(cfgPath string, paths config.Paths) (bool, error) {
 	}
 	_ = cmd.Process.Release()
 
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		if daemon.IsRunning(paths) {
 			return true, nil

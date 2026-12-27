@@ -43,6 +43,7 @@ type Pool struct {
 
 	mu              sync.RWMutex
 	stopped         bool
+	wtMu            sync.Mutex
 	watchWG         sync.WaitGroup
 	procs           map[string]*agentProc
 	diagnostics     map[string]*adapterDiagnostics
@@ -121,7 +122,9 @@ func (p *Pool) StartAgent(ctx context.Context, agentID string) error {
 		wtPath = ac.RemoteWorkspace
 	} else if ac.Worktree == "isolated" {
 		var err error
+		p.wtMu.Lock()
 		wtPath, branch, err = gitutil.CreateWorktree(ctx, p.cfg.Instance.WorkspaceAbs, agentID)
+		p.wtMu.Unlock()
 		if err != nil {
 			return err
 		}

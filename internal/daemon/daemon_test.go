@@ -213,3 +213,112 @@ func TestDaemonFlockExclusivityAndRunSockRPCRoundtrips(t *testing.T) {
 		t.Fatalf("daemon did not shut down cleanly after Down RPC")
 	}
 }
+
+func TestDaemonParallelAutostartAgents(t *testing.T) {
+	mockBin := buildMockACP(t)
+	ws := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.name", "Test"},
+		{"config", "user.email", "t@e.com"},
+	} {
+		c := exec.Command("git", args...)
+		c.Dir = ws
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	_ = os.WriteFile(filepath.Join(ws, "README.md"), []byte("hi\n"), 0o644)
+	for _, args := range [][]string{{"add", "README.md"}, {"commit", "-m", "init"}} {
+		c := exec.Command("git", args...)
+		c.Dir = ws
+		_ = c.Run()
+	}
+
+	slowBin := filepath.Join(t.TempDir(), "slow-mockacp.sh")
+	script := "#!/bin/sh\nsleep 0.5\nexec " + mockBin + " \"$@\"\n"
+	if err := os.WriteFile(slowBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	tomlCfg := `
+[instance]
+name = "parallel-boot"
+initial_master = "arch"
+wake_debounce_ms = 50
+
+[presets.mock]
+command = "` + slowBin + `"
+args = ["-acp-mcp", "-scenario=echo"]
+
+[agents.arch]
+preset = "mock"
+autostart = true
+worktree = "shared"
+permission_mode = "auto_worktree"
+capabilities = ["emit:#", "sub:#", "inspect:*"]
+
+[agents.w1]
+preset = "mock"
+autostart = true
+worktree = "isolated"
+permission_mode = "auto_worktree"
+capabilities = ["emit:bus/#", "sub:#", "inspect:*"]
+
+[agents.w2]
+preset = "mock"
+autostart = true
+worktree = "isolated"
+permission_mode = "auto_worktree"
+capabilities = ["emit:bus/#", "sub:#", "inspect:*"]
+
+[agents.w3]
+preset = "mock"
+autostart = true
+worktree = "isolated"
+permission_mode = "auto_worktree"
+capabilities = ["emit:bus/#", "sub:#", "inspect:*"]
+`
+	cfgPath := filepath.Join(ws, "aed.toml")
+	if err := os.WriteFile(cfgPath, []byte(tomlCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rtDir, err := os.MkdirTemp("/tmp", "aed-pb-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(rtDir) })
+	t.Setenv("XDG_RUNTIME_DIR", rtDir)
+
+	d, err := daemon.New(cfgPath, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	t0 := time.Now()
+	go func() { done <- d.Run(ctx) }()
+
+	paths, err := config.ResolvePaths(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if daemon.IsRunning(paths) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	elapsed := time.Since(t0)
+	if !daemon.IsRunning(paths) {
+		t.Fatal("daemon did not become ready")
+	}
+	cancel()
+	<-done
+
+	if elapsed >= 1400*time.Millisecond {
+		t.Fatalf("autostart took %v for 4x500ms agents; expected parallel boot <1.4s", elapsed)
+	}
+}

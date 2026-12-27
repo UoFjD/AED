@@ -194,13 +194,19 @@ func (d *Daemon) Run(ctx context.Context) error {
 			return err
 		}
 	}
+	var startWG sync.WaitGroup
 	for id, ac := range d.cfg.Agents {
 		if ac.Autostart {
-			if err := d.pool.StartAgent(runCtx, id); err != nil {
-				_ = st.UpdateAgentState(runCtx, id, "fault")
-			}
+			startWG.Add(1)
+			go func(agentID string) {
+				defer startWG.Done()
+				if err := d.pool.StartAgent(runCtx, agentID); err != nil {
+					_ = st.UpdateAgentState(runCtx, agentID, "fault")
+				}
+			}(id)
 		}
 	}
+	startWG.Wait()
 
 	// 9. Start wake reconciler
 	if err := d.rec.Start(runCtx); err != nil {
