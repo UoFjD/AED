@@ -295,6 +295,23 @@ func (s *Server) toolObligation(ctx context.Context, ag *store.Agent, raw json.R
 			effTarget = in.Assignee
 		}
 
+		// Persist obligation row BEFORE broadcasting event so woken consumers never race a missing row.
+		seqHint, _ := s.store.LatestSeq(ctx)
+		if err := s.store.OpenObligation(ctx, store.Obligation{
+			ID:              id,
+			ParentID:        in.ParentID,
+			Issuer:          ag.ID,
+			Assignee:        in.Assignee,
+			Title:           in.Title,
+			SpecJSON:        specStr,
+			RequireCleanGit: reqClean,
+			Status:          "open",
+			CreatedSeq:      seqHint + 1,
+			UpdatedSeq:      seqHint + 1,
+		}); err != nil {
+			return nil, err
+		}
+
 		evPayload, _ := json.Marshal(map[string]any{
 			"id":                id,
 			"action":            "open",
@@ -311,21 +328,6 @@ func (s *Server) toolObligation(ctx context.Context, ag *store.Agent, raw json.R
 			CausationTurnID: turnID,
 			GroundingTTL:    &nextTTL,
 			PayloadJSON:     string(evPayload),
-		})
-		if err != nil {
-			return nil, err
-		}
-		err = s.store.OpenObligation(ctx, store.Obligation{
-			ID:              id,
-			ParentID:        in.ParentID,
-			Issuer:          ag.ID,
-			Assignee:        in.Assignee,
-			Title:           in.Title,
-			SpecJSON:        specStr,
-			RequireCleanGit: reqClean,
-			Status:          "open",
-			CreatedSeq:      res.Event.Seq,
-			UpdatedSeq:      res.Event.Seq,
 		})
 		if err != nil {
 			return nil, err
@@ -368,11 +370,17 @@ func (s *Server) toolObligation(ctx context.Context, ag *store.Agent, raw json.R
 
 	switch in.Action {
 	case "claim":
+		if obl.Assignee != ag.ID {
+			return nil, fmt.Errorf("[EPERM] only assignee %q can claim obligation %q", obl.Assignee, obl.ID)
+		}
 		if obl.Status != "open" {
 			return nil, fmt.Errorf("[EINVAL] cannot claim obligation in status %q", obl.Status)
 		}
 		newStatus = "claimed"
 	case "resolve":
+		if obl.Assignee != ag.ID {
+			return nil, fmt.Errorf("[EPERM] only assignee %q can resolve obligation %q", obl.Assignee, obl.ID)
+		}
 		if obl.Status != "open" && obl.Status != "claimed" {
 			return nil, fmt.Errorf("[EINVAL] cannot resolve obligation in status %q", obl.Status)
 		}
@@ -396,17 +404,40 @@ func (s *Server) toolObligation(ctx context.Context, ag *store.Agent, raw json.R
 		}
 		newStatus = "resolved"
 	case "block":
+		if obl.Assignee != ag.ID {
+			return nil, fmt.Errorf("[EPERM] only assignee %q can block obligation %q", obl.Assignee, obl.ID)
+		}
+		if obl.Status != "open" && obl.Status != "claimed" {
+			return nil, fmt.Errorf("[EINVAL] cannot block obligation in status %q", obl.Status)
+		}
 		if resStr == "" {
 			return nil, fmt.Errorf("[EINVAL] block requires result")
 		}
 		newStatus = "blocked"
 	case "cancel":
+		isMaster := false
+		if ml, err := s.store.GetLease(ctx, "role/master"); err == nil && ml.Holder == ag.ID {
+			isMaster = true
+		}
+		if obl.Issuer != ag.ID && !isMaster {
+			return nil, fmt.Errorf("[EPERM] only issuer %q or current master can cancel obligation %q", obl.Issuer, obl.ID)
+		}
+		if obl.Status != "open" && obl.Status != "claimed" {
+			return nil, fmt.Errorf("[EINVAL] cannot cancel obligation in terminal status %q", obl.Status)
+		}
 		newStatus = "cancelled"
 	}
 
 	effTarget := ""
 	if newStatus == "resolved" || newStatus == "blocked" || newStatus == "cancelled" {
 		effTarget = obl.Issuer
+	}
+
+	// Persist transition BEFORE calling hub.Ingress so Reconcile / aed_await sees committed terminal status!
+	seqHint, _ := s.store.LatestSeq(ctx)
+	updated, err := s.store.TransitionObligation(ctx, obl.ID, newStatus, resStr, resolvedGit, seqHint+1)
+	if err != nil {
+		return nil, err
 	}
 
 	evPayload, _ := json.Marshal(map[string]any{
@@ -419,7 +450,7 @@ func (s *Server) toolObligation(ctx context.Context, ag *store.Agent, raw json.R
 		"result":       json.RawMessage(fallbackJSON(resStr)),
 		"resolved_git": resolvedGit,
 	})
-	evRes, err := s.hub.Ingress(ctx, hub.IngressRequest{
+	_, err = s.hub.Ingress(ctx, hub.IngressRequest{
 		Topic:           "sys/obligation/" + obl.ID,
 		EffectiveTarget: effTarget,
 		Sender:          "agent:" + ag.ID,
@@ -429,11 +460,6 @@ func (s *Server) toolObligation(ctx context.Context, ag *store.Agent, raw json.R
 		GitAnchor:       resolvedGit,
 		PayloadJSON:     string(evPayload),
 	})
-	if err != nil {
-		return nil, err
-	}
-
-	updated, err := s.store.TransitionObligation(ctx, obl.ID, newStatus, resStr, resolvedGit, evRes.Event.Seq)
 	if err != nil {
 		return nil, err
 	}
@@ -511,6 +537,9 @@ func (s *Server) toolLease(ctx context.Context, ag *store.Agent, raw json.RawMes
 		}, nil
 
 	case "release":
+		if in.Resource == "role/master" {
+			return nil, fmt.Errorf("[EPERM] cannot release role/master directly; use transfer or aed master set")
+		}
 		if !config.HasCapability(ag.Capabilities, "lease:"+in.Resource) {
 			return nil, fmt.Errorf("[EPERM] agent %q lacks lease capability for %q", ag.ID, in.Resource)
 		}
@@ -585,31 +614,33 @@ func (s *Server) toolSpawn(ctx context.Context, ag *store.Agent, raw json.RawMes
 		return nil, err
 	}
 
-	// Concurrency slot quota (max_children)
-	activeChildren, err := s.store.CountActiveChildren(ctx, ag.ID)
+	// Concurrency slot quota (max_children) including slots already delegated to active children
+	activeChildren, err := s.store.ListActiveChildren(ctx, ag.ID)
 	if err != nil {
 		return nil, err
 	}
+	usedSlots := 0
+	for _, ch := range activeChildren {
+		usedSlots++
+		if _, _, chSub := config.ParseSpawnCap(ch.Capabilities); chSub > 0 {
+			usedSlots += chSub
+		}
+	}
 	_, _, childSubSlots := config.ParseSpawnCap(req.Capabilities)
-	if activeChildren+1+childSubSlots > maxChildren {
-		return nil, fmt.Errorf("[EQUOTA] spawning %q exceeds max_children=%d (active=%d, child_spawn_slots=%d)",
-			req.Name, maxChildren, activeChildren, childSubSlots)
+	if usedSlots+1+childSubSlots > maxChildren {
+		return nil, fmt.Errorf("[EQUOTA] spawning %q exceeds max_children=%d (used_slots=%d, requested=%d)",
+			req.Name, maxChildren, usedSlots, 1+childSubSlots)
 	}
 
-	// Turn quota allocation from parent's remaining budget
+	// Atomic turn quota allocation from parent's remaining budget
 	if req.MaxTurns <= 0 {
 		return nil, fmt.Errorf("[EINVAL] max_turns must be positive")
-	}
-	remTurns := ag.MaxTurns - ag.TurnsUsed
-	if req.MaxTurns > remTurns {
-		return nil, fmt.Errorf("[EQUOTA] requested max_turns=%d exceeds parent remaining turns=%d", req.MaxTurns, remTurns)
 	}
 	if s.spawner == nil {
 		return nil, fmt.Errorf("[EINVAL] spawner unavailable")
 	}
 
-	// Deduct from parent before spawning; refund on failure
-	if err := s.store.AdjustAgentTurns(ctx, ag.ID, 0, -req.MaxTurns, nil); err != nil {
+	if err := s.store.AllocateTurns(ctx, ag.ID, req.MaxTurns); err != nil {
 		return nil, err
 	}
 	res, err := s.spawner.Spawn(ctx, ag.ID, req)
@@ -620,9 +651,6 @@ func (s *Server) toolSpawn(ctx context.Context, ag *store.Agent, raw json.RawMes
 
 	if req.InitialPrompt != "" {
 		turnID, nextTTL, _ := s.currentTurnTTLAndID(ag.ID)
-		if nextTTL == 0 {
-			nextTTL = 1
-		}
 		payload, _ := json.Marshal(map[string]string{"prompt": req.InitialPrompt})
 		_, _ = s.hub.Ingress(ctx, hub.IngressRequest{
 			Topic:           "inbox/" + res.AgentID,

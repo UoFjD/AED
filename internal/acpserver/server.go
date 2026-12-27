@@ -39,8 +39,8 @@ type Server struct {
 
 	mu             sync.Mutex
 	lastSeenTurnID int64
-	inFlight       bool
-	pendingPerms   map[string]string // rpcID -> perm ReqID
+	inFlightCount  int
+	pendingPerms   map[string]harness.PermissionRequest
 	promptWG       sync.WaitGroup
 }
 
@@ -49,7 +49,7 @@ func New(client *daemon.Client, r io.Reader, w io.Writer) *Server {
 		client:       client,
 		r:            r,
 		w:            w,
-		pendingPerms: make(map[string]string),
+		pendingPerms: make(map[string]harness.PermissionRequest),
 	}
 }
 
@@ -227,13 +227,15 @@ func (s *Server) handlePrompt(ctx context.Context, reqID json.RawMessage, text s
 	defer s.promptWG.Done()
 
 	s.mu.Lock()
-	s.inFlight = true
+	s.inFlightCount++
 	lastSeen := s.lastSeenTurnID
 	s.mu.Unlock()
 
 	defer func() {
 		s.mu.Lock()
-		s.inFlight = false
+		if s.inFlightCount > 0 {
+			s.inFlightCount--
+		}
 		s.mu.Unlock()
 	}()
 
@@ -302,9 +304,9 @@ func (s *Server) watchPermissions(ctx context.Context, ch <-chan harness.Permiss
 				return
 			}
 			s.mu.Lock()
-			active := s.inFlight
+			active := s.inFlightCount > 0
 			if active {
-				s.pendingPerms[pr.ReqID] = pr.ReqID
+				s.pendingPerms[pr.ReqID] = pr
 			}
 			s.mu.Unlock()
 			if !active {
@@ -333,7 +335,7 @@ func (s *Server) handlePermissionReply(ctx context.Context, msg rpcMsg) {
 		return
 	}
 	s.mu.Lock()
-	reqID, ok := s.pendingPerms[idStr]
+	pr, ok := s.pendingPerms[idStr]
 	delete(s.pendingPerms, idStr)
 	s.mu.Unlock()
 	if !ok {
@@ -345,6 +347,17 @@ func (s *Server) handlePermissionReply(ctx context.Context, msg rpcMsg) {
 		} `json:"outcome"`
 	}
 	_ = json.Unmarshal(msg.Result, &res)
-	allow := strings.Contains(strings.ToLower(res.Outcome.OptionID), "allow")
-	_ = s.client.Approve(ctx, reqID, allow, "acp")
+	allow := false
+	matchedOption := false
+	for _, opt := range pr.Options {
+		if opt.OptionID == res.Outcome.OptionID {
+			matchedOption = true
+			allow = strings.HasPrefix(strings.ToLower(opt.Kind), "allow")
+			break
+		}
+	}
+	if !matchedOption {
+		allow = strings.HasPrefix(strings.ToLower(res.Outcome.OptionID), "allow")
+	}
+	_ = s.client.Approve(ctx, pr.ReqID, allow, "acp")
 }

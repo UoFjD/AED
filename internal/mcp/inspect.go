@@ -192,6 +192,9 @@ func (s *Server) toolInspect(ctx context.Context, ag *store.Agent, raw json.RawM
 			if err != nil {
 				return nil, fmt.Errorf("[EINVAL] turn %d not found", turnID)
 			}
+			if turn.AgentID != targetAgent {
+				return nil, fmt.Errorf("[EINVAL] turn %d does not belong to agent %q", turnID, targetAgent)
+			}
 			items, err := s.store.GetTranscriptItems(ctx, turnID)
 			if err != nil {
 				return nil, err

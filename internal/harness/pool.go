@@ -42,8 +42,11 @@ type Pool struct {
 	permBroker *PermissionBroker
 
 	mu              sync.RWMutex
+	stopped         bool
+	watchWG         sync.WaitGroup
 	procs           map[string]*agentProc
 	tokens          map[string]string
+	expiredDone     map[string]bool
 	recoveryBackoff time.Duration
 	onRecovery      func(agentID string, prevTurn int64)
 	onReconcile     func()
@@ -61,6 +64,7 @@ func NewPool(cfg *config.Config, st *store.Store, hb *hub.Hub, paths config.Path
 		permBroker:      NewPermissionBroker(hb),
 		procs:           make(map[string]*agentProc),
 		tokens:          make(map[string]string),
+		expiredDone:     make(map[string]bool),
 		recoveryBackoff: 1 * time.Second,
 	}
 }
@@ -140,7 +144,8 @@ func (p *Pool) StartAgent(ctx context.Context, agentID string) error {
 		}
 	}
 
-	return p.bootProcess(ctx, agentID, ac, preset, wtPath, "", "")
+	_, err := p.bootProcess(ctx, agentID, ac, preset, wtPath, "", "", 0)
+	return err
 }
 
 func (p *Pool) bootProcess(
@@ -151,7 +156,14 @@ func (p *Pool) bootProcess(
 	wtPath string,
 	resumeSessionID string,
 	forkFromSessionID string,
-) error {
+	priorCrashes int,
+) (bool, error) {
+	p.mu.RLock()
+	if p.stopped {
+		p.mu.RUnlock()
+		return false, fmt.Errorf("pool stopped")
+	}
+	p.mu.RUnlock()
 	cmdName := preset.Command
 	cmdArgs := append([]string(nil), preset.Args...)
 	cmdDir := wtPath
@@ -227,7 +239,7 @@ func (p *Pool) bootProcess(
 
 	cl, err := startACPClient(ctx, agentID, cmdDir, cmdName, cmdArgs, reqHandler)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -235,7 +247,7 @@ func (p *Pool) bootProcess(
 	caps, err := cl.initialize(initCtx)
 	if err != nil {
 		cl.close()
-		return fmt.Errorf("acp initialize %s: %w", agentID, err)
+		return false, fmt.Errorf("acp initialize %s: %w", agentID, err)
 	}
 
 	// Build dual MCP injection config (PRD §7.1)
@@ -266,6 +278,7 @@ func (p *Pool) bootProcess(
 
 	sessID := ""
 	rebuilt := false
+	forkedOK := false
 
 	// Attempt session/fork if requested
 	if forkFromSessionID != "" && caps.ForkSession {
@@ -276,7 +289,10 @@ func (p *Pool) bootProcess(
 		}); err == nil {
 			var s struct{ SessionID string `json:"sessionId"` }
 			_ = json.Unmarshal(res, &s)
-			sessID = s.SessionID
+			if s.SessionID != "" {
+				sessID = s.SessionID
+				forkedOK = true
+			}
 		}
 	}
 
@@ -318,7 +334,7 @@ func (p *Pool) bootProcess(
 		})
 		if err != nil {
 			cl.close()
-			return fmt.Errorf("acp session/new %s: %w", agentID, err)
+			return false, fmt.Errorf("acp session/new %s: %w", agentID, err)
 		}
 		var s struct{ SessionID string `json:"sessionId"` }
 		_ = json.Unmarshal(res, &s)
@@ -333,15 +349,21 @@ func (p *Pool) bootProcess(
 		worktreePath: wtPath,
 		remoteSock:   remoteSock,
 		permMode:     permMode,
+		crashes:      priorCrashes,
 	}
 
 	p.mu.Lock()
+	if p.stopped {
+		p.mu.Unlock()
+		cl.close()
+		return false, fmt.Errorf("pool stopped")
+	}
 	if old, exists := p.procs[agentID]; exists {
-		proc.crashes = old.crashes
 		old.stopping.Store(true)
 	}
 	p.procs[agentID] = proc
 	onRec := p.onRecovery
+	p.watchWG.Add(1)
 	p.mu.Unlock()
 
 	_ = p.store.UpdateAgentSession(ctx, agentID, sessID)
@@ -357,8 +379,11 @@ func (p *Pool) bootProcess(
 		onRec(agentID, prevTurn)
 	}
 
-	go p.watchCrash(proc, ac, preset)
-	return nil
+	go func() {
+		defer p.watchWG.Done()
+		p.watchCrash(proc, ac, preset)
+	}()
+	return forkedOK, nil
 }
 
 func (p *Pool) watchCrash(proc *agentProc, ac config.AgentConfig, preset config.PresetConfig) {
@@ -367,20 +392,43 @@ func (p *Pool) watchCrash(proc *agentProc, ac config.AgentConfig, preset config.
 		return
 	}
 
+	p.mu.RLock()
+	stopped := p.stopped
+	baseBackoff := p.recoveryBackoff
+	onReconcile := p.onReconcile
+	p.mu.RUnlock()
+	if stopped {
+		return
+	}
+
 	ctx := context.Background()
 	_ = p.store.UpdateAgentState(ctx, proc.agentID, "fault")
 	sp, _ := json.Marshal(map[string]any{"agent": proc.agentID, "state": "fault"})
 	_ = p.hub.PublishStateRetained(proc.agentID, sp)
 
-	p.mu.RLock()
-	baseBackoff := p.recoveryBackoff
-	onReconcile := p.onReconcile
-	p.mu.RUnlock()
+	nextCrashes := proc.crashes + 1
+	if nextCrashes > 3 {
+		faultPayload, _ := json.Marshal(map[string]any{"agent": proc.agentID, "reason": "3 consecutive runtime crash failures"})
+		ttl := 2
+		_, _ = p.hub.Ingress(ctx, hub.IngressRequest{
+			Topic:        "irq/critical/agent_fault",
+			Sender:       "sys:kernel",
+			GroundingTTL: &ttl,
+			PayloadJSON:  string(faultPayload),
+		})
+		return
+	}
 
 	for attempt := 0; attempt < 3; attempt++ {
 		if proc.stopping.Load() {
 			return
 		}
+		p.mu.RLock()
+		if p.stopped {
+			p.mu.RUnlock()
+			return
+		}
+		p.mu.RUnlock()
 		// Exponential backoff: 1x, 3x, 9x (1s, 3s, 9s by default)
 		mult := 1
 		for i := 0; i < attempt; i++ {
@@ -390,7 +438,7 @@ func (p *Pool) watchCrash(proc *agentProc, ac config.AgentConfig, preset config.
 		if proc.stopping.Load() {
 			return
 		}
-		err := p.bootProcess(ctx, proc.agentID, ac, preset, proc.worktreePath, proc.sessionID, "")
+		_, err := p.bootProcess(ctx, proc.agentID, ac, preset, proc.worktreePath, proc.sessionID, "", nextCrashes)
 		if err == nil {
 			if onReconcile != nil {
 				onReconcile()
@@ -564,6 +612,13 @@ func (p *Pool) RunTurn(ctx context.Context, in reconcile.TurnInput) (*reconcile.
 		}
 	}
 
+	// Successful turn resets consecutive crash counter
+	p.mu.Lock()
+	if cur, ok := p.procs[in.AgentID]; ok && cur == proc {
+		cur.crashes = 0
+	}
+	p.mu.Unlock()
+
 	return &reconcile.TurnOutput{
 		TurnID:       in.TurnID,
 		AgentID:      in.AgentID,
@@ -597,10 +652,16 @@ func (p *Pool) Spawn(ctx context.Context, parentID string, req mcp.SpawnRequest)
 	presetName := req.Mode
 	forkFromSession := ""
 	if req.Mode == "fork_self" {
-		presetName = parent.Preset
-		if strings.HasPrefix(presetName, "fork:") {
-			presetName = strings.TrimPrefix(presetName, "fork:")
+		// Walk parent_id chain to find the concrete preset name across nested forks (A -> B -> C).
+		cur := parent
+		for strings.HasPrefix(cur.Preset, "fork:") && cur.ParentID != "" {
+			next, err := p.store.GetAgent(ctx, cur.ParentID)
+			if err != nil {
+				break
+			}
+			cur = next
 		}
+		presetName = cur.Preset
 		forkFromSession = parent.ACPSessionID
 	}
 	preset, ok := p.cfg.Presets[presetName]
@@ -654,20 +715,29 @@ func (p *Pool) Spawn(ctx context.Context, parentID string, req mcp.SpawnRequest)
 	_ = p.store.SetSubscription(ctx, req.Name, "inbox/"+req.Name, true, 0)
 	_ = p.store.SetSubscription(ctx, req.Name, "irq/critical/#", true, 0)
 
-	if err := p.bootProcess(ctx, req.Name, childAC, preset, wtPath, "", forkFromSession); err != nil {
+	forkedOK, err := p.bootProcess(ctx, req.Name, childAC, preset, wtPath, "", forkFromSession, 0)
+	if err != nil {
 		_ = p.store.UpdateAgentState(ctx, req.Name, "stopped")
+		if req.Worktree == "isolated" {
+			_ = gitutil.RemoveWorktree(ctx, p.cfg.Instance.WorkspaceAbs, req.Name)
+		}
 		return nil, err
 	}
 	return &mcp.SpawnResult{
 		AgentID:      req.Name,
 		WorktreePath: wtPath,
 		Branch:       branch,
-		Forked:       forkFromSession != "",
+		Forked:       forkedOK,
 	}, nil
 }
 
 func (p *Pool) HandleAgentExpired(ctx context.Context, ag store.Agent) {
 	p.mu.Lock()
+	if p.expiredDone[ag.ID] {
+		p.mu.Unlock()
+		return
+	}
+	p.expiredDone[ag.ID] = true
 	proc, ok := p.procs[ag.ID]
 	if ok {
 		proc.stopping.Store(true)
@@ -691,6 +761,7 @@ func (p *Pool) HandleAgentExpired(ctx context.Context, ag store.Agent) {
 
 func (p *Pool) StopAll(ctx context.Context) error {
 	p.mu.Lock()
+	p.stopped = true
 	procs := make([]*agentProc, 0, len(p.procs))
 	for id, pr := range p.procs {
 		pr.stopping.Store(true)
@@ -703,6 +774,7 @@ func (p *Pool) StopAll(ctx context.Context) error {
 		pr.client.close()
 		_ = p.store.UpdateAgentState(ctx, pr.agentID, "stopped")
 	}
+	p.watchWG.Wait()
 	return nil
 }
 

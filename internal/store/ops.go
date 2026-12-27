@@ -165,6 +165,44 @@ func (s *Store) CountActiveChildren(ctx context.Context, parentID string) (int, 
 	return n, err
 }
 
+func (s *Store) ListActiveChildren(ctx context.Context, parentID string) ([]Agent, error) {
+	rows, err := s.rdb.QueryContext(ctx,
+		`SELECT `+agentCols+` FROM agents WHERE parent_id = ? AND state != 'stopped'`, parentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Agent
+	for rows.Next() {
+		a, err := scanAgent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// AllocateTurns atomically deducts amount from agent's max_turns iff (max_turns - turns_used) >= amount.
+func (s *Store) AllocateTurns(ctx context.Context, agentID string, amount int) error {
+	if amount <= 0 {
+		return fmt.Errorf("[EINVAL] turn allocation must be positive")
+	}
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	res, err := s.wdb.ExecContext(ctx,
+		`UPDATE agents SET max_turns = max_turns - ? WHERE id = ? AND (max_turns - turns_used) >= ?`,
+		amount, agentID, amount)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("[EQUOTA] insufficient remaining turns on %q for allocation %d", agentID, amount)
+	}
+	return nil
+}
+
 func (s *Store) UpdateAgentState(ctx context.Context, id, state string) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
@@ -300,6 +338,42 @@ func (s *Store) ListEventsSince(ctx context.Context, topicFilter string, sinceSe
 				break
 			}
 		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListAllEventsSince(ctx context.Context, sinceSeq int64) ([]Event, error) {
+	rows, err := s.rdb.QueryContext(ctx,
+		`SELECT `+eventCols+` FROM events WHERE seq > ? ORDER BY seq ASC`, sinceSeq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Event
+	for rows.Next() {
+		ev, err := scanEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListWakeDeliveredSince(ctx context.Context, agentID string, sinceSeq int64) (map[int64]bool, error) {
+	rows, err := s.rdb.QueryContext(ctx,
+		`SELECT event_seq FROM wake_delivered WHERE agent_id = ? AND event_seq > ?`, agentID, sinceSeq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[int64]bool)
+	for rows.Next() {
+		var seq int64
+		if err := rows.Scan(&seq); err != nil {
+			return nil, err
+		}
+		out[seq] = true
 	}
 	return out, rows.Err()
 }
@@ -1271,11 +1345,8 @@ func (s *Store) SearchTranscript(ctx context.Context, agentID, query string, lim
 	if limit > 200 {
 		limit = 200
 	}
-	// Quote user query safely for FTS5 phrase/token matching if it contains punctuation.
-	ftsQuery := query
-	if strings.ContainsAny(query, `":-*^()`) {
-		ftsQuery = `"` + strings.ReplaceAll(query, `"`, `""`) + `"`
-	}
+	// Safely quote query for FTS5 whenever it contains non-alphanumeric syntax chars or FTS5 boolean operators.
+	ftsQuery := quoteFTS5Query(query)
 	q := `
 		SELECT ti.id, ti.turn_id, ti.agent_id, ti.item_seq, ti.kind, ti.tool_name, ti.exit_code, ti.content_text, ti.raw_json, ti.created_at
 		FROM transcript_fts f
@@ -1320,6 +1391,28 @@ func (s *Store) RecordFileTouch(ctx context.Context, turnID int64, agentID, file
 		`INSERT INTO file_touches(turn_id, agent_id, file_path, op, created_at) VALUES (?, ?, ?, ?, ?)`,
 		turnID, agentID, filePath, op, nowMS())
 	return err
+}
+
+func quoteFTS5Query(query string) string {
+	needsQuote := false
+	for _, r := range query {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == ' ') {
+			needsQuote = true
+			break
+		}
+	}
+	if !needsQuote {
+		for _, tok := range strings.Fields(query) {
+			switch strings.ToUpper(tok) {
+			case "AND", "OR", "NOT", "NEAR":
+				needsQuote = true
+			}
+		}
+	}
+	if needsQuote {
+		return `"` + strings.ReplaceAll(query, `"`, `""`) + `"`
+	}
+	return query
 }
 
 func (s *Store) QueryFileTouches(ctx context.Context, filePath string, limit int) ([]FileTouch, error) {

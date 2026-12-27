@@ -378,6 +378,13 @@ func (r *Reconciler) reconcileOnce() {
 		}
 		if ag.TurnsUsed >= ag.MaxTurns {
 			_ = r.store.UpdateAgentState(ctx, ag.ID, "stopped")
+			_ = r.store.CancelWaitsForAgent(ctx, ag.ID)
+			r.mu.Lock()
+			cb := r.onAgentExpired
+			r.mu.Unlock()
+			if cb != nil {
+				cb(ctx, ag)
+			}
 			continue
 		}
 
@@ -440,21 +447,29 @@ func (r *Reconciler) evaluateAgent(ctx context.Context, ag store.Agent, now int6
 	if err != nil {
 		return nil
 	}
-	evs, err := r.store.ListEventsSince(ctx, "#", ag.LastWakeEvalSeq, 200)
+	evs, err := r.store.ListAllEventsSince(ctx, ag.LastWakeEvalSeq)
 	if err != nil || len(evs) == 0 {
 		return nil
 	}
 
-	// Exclude events already delivered in wake frames (e.g. NMI during masked section)
-	delivered := r.loadDeliveredSet(ctx, ag.ID, ag.LastWakeEvalSeq)
+	// Exclude events already delivered in wake frames (e.g. NMI, await, or human_prompt turns)
+	delivered, _ := r.store.ListWakeDeliveredSince(ctx, ag.ID, ag.LastWakeEvalSeq)
 
 	var matched []store.Event
+	var contiguousSafeSeq int64
+	sawPendingMatch := false
 	fast := false
 	for _, ev := range evs {
 		if delivered[ev.Seq] {
+			if !sawPendingMatch && !ag.MaskNonIRQ {
+				contiguousSafeSeq = ev.Seq
+			}
 			continue
 		}
 		if ev.Sender == "agent:"+ag.ID {
+			if !sawPendingMatch && !ag.MaskNonIRQ {
+				contiguousSafeSeq = ev.Seq
+			}
 			continue
 		}
 		isNMI := config.TopicMatch("irq/critical/#", ev.Topic)
@@ -472,6 +487,9 @@ func (r *Reconciler) evaluateAgent(ctx context.Context, ag store.Agent, now int6
 			}
 		}
 		if !hit {
+			if !sawPendingMatch && !ag.MaskNonIRQ {
+				contiguousSafeSeq = ev.Seq
+			}
 			continue
 		}
 
@@ -480,13 +498,22 @@ func (r *Reconciler) evaluateAgent(ctx context.Context, ag store.Agent, now int6
 			if strings.HasPrefix(ev.Sender, "agent:") {
 				r.emitTTLExhaustedOnce(ctx, ev, ag.ID)
 			}
+			if !sawPendingMatch && !ag.MaskNonIRQ {
+				contiguousSafeSeq = ev.Seq
+			}
 			continue
 		}
 
+		sawPendingMatch = true
 		matched = append(matched, ev)
 		if isNMI || ev.EffectiveTarget == ag.ID || ev.Topic == "inbox/"+ag.ID || ev.Topic == "inbox/master" {
 			fast = true
 		}
+	}
+
+	// Advance watermark over scanned contiguous non-matching events when unmasked so scanning stays bounded.
+	if contiguousSafeSeq > ag.LastWakeEvalSeq && !ag.MaskNonIRQ {
+		_ = r.store.UpdateAgentCursors(ctx, ag.ID, &contiguousSafeSeq, nil)
 	}
 
 	if len(matched) == 0 {
@@ -500,37 +527,12 @@ func (r *Reconciler) evaluateAgent(ctx context.Context, ag store.Agent, now int6
 	}
 }
 
-func (r *Reconciler) loadDeliveredSet(ctx context.Context, agentID string, sinceSeq int64) map[int64]bool {
-	// We check via store's ListInboxEvents complement or direct helper:
-	// Actually, we can simply track delivered seqs via Store? Let's keep a lightweight query in store or memory.
-	// Since store records wake_delivered, we use our in-memory cache + store's RecordWakeDelivered.
-	// Wait: let's add a clean helper check in-memory? Even better: we already track wake_delivered in SQLite
-	// across restarts, let's check via store! For now we keep a helper map on Reconciler or query store.
-	return r.deliveredSince(ctx, agentID, sinceSeq)
-}
-
-func (r *Reconciler) deliveredSince(ctx context.Context, agentID string, sinceSeq int64) map[int64]bool {
-	res := make(map[int64]bool)
-	turns, err := r.store.ListTurns(ctx, agentID, 20)
-	if err != nil {
-		return res
-	}
-	for _, t := range turns {
-		for _, seq := range t.TriggerSeqs {
-			if seq > sinceSeq {
-				res[seq] = true
-			}
-		}
-	}
-	return res
-}
-
 func (r *Reconciler) evalWaitPredicate(ctx context.Context, w store.Wait, now int64) (matched bool, evs []store.Event, timedOut bool) {
 	if w.DeadlineMS != nil && now >= *w.DeadlineMS {
 		return true, nil, true
 	}
 
-	sinceEvs, err := r.store.ListEventsSince(ctx, "#", w.ArmedAtSeq, 200)
+	sinceEvs, err := r.store.ListAllEventsSince(ctx, w.ArmedAtSeq)
 	if err != nil {
 		return false, nil, false
 	}
@@ -803,9 +805,10 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) {
 		_ = r.store.TriggerWait(ctx, cand.waitID, trigBy)
 	}
 
-	// Commit wake delivery & advance last_wake_eval_seq (only when !mask_non_irq!)
+	// Commit wake delivery; ONLY advance last_wake_eval_seq for contiguous subscription wakes when unmasked
+	// so out-of-order triggers (human_prompt, await_triggered, NMI) never jump over earlier un-delivered wake events.
 	_ = r.store.RecordWakeDelivered(ctx, ag.ID, trigSeqs)
-	if !ag.MaskNonIRQ && maxEvSeq > 0 {
+	if cand.wakeType == "subscription" && !ag.MaskNonIRQ && maxEvSeq > 0 {
 		_ = r.store.UpdateAgentCursors(ctx, ag.ID, &maxEvSeq, nil)
 	}
 
@@ -938,15 +941,28 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) {
 
 		// Refresh agent to check state (could have transitioned to fault or hit max_turns)
 		nextState := "idle"
+		exhausted := false
+		var latestAg *store.Agent
 		if latest, err := r.store.GetAgent(endCtx, ag.ID); err == nil {
+			latestAg = latest
 			if latest.State == "fault" || latest.State == "stopped" {
 				nextState = latest.State
 			} else if latest.TurnsUsed >= latest.MaxTurns {
 				nextState = "stopped"
+				exhausted = true
 			}
 		}
 		_ = r.store.UpdateAgentState(endCtx, ag.ID, nextState)
 		r.publishState(ag.ID, nextState, turn.ID, estTok)
+		if exhausted && latestAg != nil {
+			_ = r.store.CancelWaitsForAgent(endCtx, ag.ID)
+			r.mu.Lock()
+			cb := r.onAgentExpired
+			r.mu.Unlock()
+			if cb != nil {
+				cb(endCtx, *latestAg)
+			}
+		}
 
 		donePayload, _ := json.Marshal(map[string]any{
 			"turn_id":     turn.ID,
@@ -1013,9 +1029,8 @@ func (r *Reconciler) checkDeadlock(ctx context.Context, anyRunning bool) {
 		return
 	}
 
-	// Any armed waits still waiting on external topics or unexpired deadlines?
-	armedWaits, err := r.store.ListArmedWaits(ctx, "")
-	if err == nil && len(armedWaits) > 0 {
+	// Any armed waits belonging to active (non-stopped, non-fault) agents?
+	if r.hasLiveArmedWaits(ctx) {
 		r.cancelDeadlockTimer()
 		return
 	}
@@ -1042,6 +1057,20 @@ func (r *Reconciler) checkDeadlock(ctx context.Context, anyRunning bool) {
 	r.mu.Unlock()
 }
 
+func (r *Reconciler) hasLiveArmedWaits(ctx context.Context) bool {
+	armedWaits, err := r.store.ListArmedWaits(ctx, "")
+	if err != nil || len(armedWaits) == 0 {
+		return false
+	}
+	for _, w := range armedWaits {
+		ag, err := r.store.GetAgent(ctx, w.AgentID)
+		if err == nil && ag.State != "stopped" && ag.State != "fault" {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Reconciler) cancelDeadlockTimer() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1065,7 +1094,7 @@ func (r *Reconciler) confirmAndEmitDeadlock(sig string, ids []string) {
 	}
 	r.mu.Unlock()
 
-	if armedWaits, err := r.store.ListArmedWaits(ctx, ""); err == nil && len(armedWaits) > 0 {
+	if r.hasLiveArmedWaits(ctx) {
 		return
 	}
 	count, curIDs, err := r.store.CountOpenObligations(ctx)

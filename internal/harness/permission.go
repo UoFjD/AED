@@ -70,24 +70,43 @@ func isPathWithin(worktreePath, targetPath string) bool {
 	}
 	cand = filepath.Clean(cand)
 
-	// Resolve symlinks on the deepest existing ancestor to defeat symlink escapes
-	resolved := resolveDeepest(cand)
+	// Resolve symlinks on the deepest existing ancestor (including dangling symlinks) to defeat symlink escapes.
+	resolved, ok := resolveDeepest(cand, 0)
+	if !ok {
+		return false
+	}
 	if resolved == wtAbs {
 		return true
 	}
 	return strings.HasPrefix(resolved, wtAbs+string(filepath.Separator))
 }
 
-func resolveDeepest(p string) string {
-	cur := p
+func resolveDeepest(p string, depth int) (string, bool) {
+	if depth > 16 {
+		return "", false
+	}
+	cur := filepath.Clean(p)
 	var tail []string
 	for {
-		if _, err := os.Lstat(cur); err == nil {
-			if realPath, err := filepath.EvalSymlinks(cur); err == nil {
-				parts := append([]string{realPath}, tail...)
-				return filepath.Clean(filepath.Join(parts...))
+		info, err := os.Lstat(cur)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				target, rerr := os.Readlink(cur)
+				if rerr != nil {
+					return "", false
+				}
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(cur), target)
+				}
+				parts := append([]string{target}, tail...)
+				return resolveDeepest(filepath.Join(parts...), depth+1)
 			}
-			break
+			realPath, rerr := filepath.EvalSymlinks(cur)
+			if rerr != nil {
+				return "", false
+			}
+			parts := append([]string{realPath}, tail...)
+			return filepath.Clean(filepath.Join(parts...)), true
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
@@ -96,7 +115,7 @@ func resolveDeepest(p string) string {
 		tail = append([]string{filepath.Base(cur)}, tail...)
 		cur = parent
 	}
-	return filepath.Clean(p)
+	return filepath.Clean(p), true
 }
 
 func EvaluateAutoWorktree(worktreePath string, params PermissionParams) bool {
@@ -172,17 +191,23 @@ func NewPermissionBroker(hb *hub.Hub) *PermissionBroker {
 		pending:  make(map[string]chan PermissionDecision),
 		requests: make(map[string]PermissionRequest),
 	}
-	// Listen for MQTT human/reply/<req_id> decisions
+	// Listen for MQTT human/reply/<req_id> decisions from human:* or ext:* senders only.
 	hb.OnIngressEvent(func(ev hubEvent) {
 		if !strings.HasPrefix(ev.Topic, "human/reply/") {
 			return
 		}
-		reqID := strings.TrimPrefix(ev.Topic, "human/reply/")
-		var dec PermissionDecision
-		if err := json.Unmarshal([]byte(ev.PayloadJSON), &dec); err != nil {
+		if strings.HasPrefix(ev.Sender, "agent:") {
 			return
 		}
-		_ = pb.Resolve(reqID, dec.Allow, dec.Reason)
+		reqID := strings.TrimPrefix(ev.Topic, "human/reply/")
+		var dec struct {
+			Allow  *bool  `json:"allow"`
+			Reason string `json:"reason"`
+		}
+		if err := json.Unmarshal([]byte(ev.PayloadJSON), &dec); err != nil || dec.Allow == nil {
+			return
+		}
+		_ = pb.Resolve(reqID, *dec.Allow, dec.Reason)
 	})
 	return pb
 }

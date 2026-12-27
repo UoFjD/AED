@@ -158,7 +158,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 			if err != nil {
 				return
 			}
-			go d.handleConn(runCtx, conn)
+			acceptWG.Add(1)
+			go func(c net.Conn) {
+				defer acceptWG.Done()
+				d.handleConn(runCtx, c)
+			}(conn)
 		}
 	}()
 
@@ -226,12 +230,8 @@ func (d *Daemon) recordMasterPivot(ctx context.Context, from, to string, epoch i
 
 func (d *Daemon) broadcastPermissionRequest(req harness.PermissionRequest) {
 	d.mu.Lock()
-	watchers := make([]chan harness.PermissionRequest, 0, len(d.permWatchers))
+	defer d.mu.Unlock()
 	for _, ch := range d.permWatchers {
-		watchers = append(watchers, ch)
-	}
-	d.mu.Unlock()
-	for _, ch := range watchers {
 		select {
 		case ch <- req:
 		default:

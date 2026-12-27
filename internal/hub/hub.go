@@ -335,13 +335,7 @@ func (h *Hub) ClearRetained(topic string) error {
 func (h *Hub) notify(ev store.Event) {
 	h.mu.RLock()
 	cbs := append([]func(store.Event){}, h.callbacks...)
-	subs := make([]*eventSub, 0, len(h.subs))
 	for _, s := range h.subs {
-		subs = append(subs, s)
-	}
-	h.mu.RUnlock()
-
-	for _, s := range subs {
 		if s.filter == "" || s.filter == "#" || config.TopicMatch(s.filter, ev.Topic) {
 			select {
 			case s.ch <- ev:
@@ -349,6 +343,8 @@ func (h *Hub) notify(ev store.Event) {
 			}
 		}
 	}
+	h.mu.RUnlock()
+
 	for _, cb := range cbs {
 		cb(ev)
 	}

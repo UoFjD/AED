@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/aed-runtime/aed/internal/store"
@@ -65,6 +66,7 @@ func startACPClient(
 	onServerReq func(ctx context.Context, method string, params json.RawMessage) (any, *rpcErrObj),
 ) (*acpClient, error) {
 	cmd := exec.Command(command, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if workDir != "" {
 		cmd.Dir = workDir
 	}
@@ -261,6 +263,8 @@ func (c *acpClient) close() {
 	case <-c.done:
 	case <-time.After(500 * time.Millisecond):
 		if c.cmd.Process != nil {
+			// Kill the entire child process group so grandchildren (mcp-stdio, sub-shells) do not leak.
+			_ = syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL)
 			_ = c.cmd.Process.Kill()
 		}
 		<-c.done
