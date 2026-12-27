@@ -320,7 +320,8 @@ CREATE INDEX idx_file_touches_path ON file_touches(file_path, turn_id DESC);
   - `any_topics` (`array<string>`, optional)：任一 Topic Filter 出现 `seq > armed_at_seq` 的新事件即满足（校验调用者具备对应 `sub:<filter>` 权限即可，无需长期 `wake:<filter>` 权限）。
   - `all_topics` (`array<string>`, optional)：列表内**每一个** Topic Filter 在 `seq > armed_at_seq` 均至少出现过一条事件才满足。
   - `obligations` (`array<string>`, optional)：等待指定的 Obligation ID 全部进入终态（`resolved` / `blocked` / `cancelled`）。
-  - `since_seq` (`integer`, optional)：显式指定电平检查起点序号；**若省略，默认取当前正在执行的 `Turn` 启动时刻的 `turn_start_seq`**（防止同一轮内先 `aed_emit` 触发秒级外部脚本返回、后调 `aed_await` 之间因模型解码延迟漏掉已到达的回执事件！）。
+  - `emit`（可选）：随等待发送一个事件，沿用 `aed_emit` 的参数与权限、租约验印、TTL 和路由规则。事件写入、取消旧 Wait 和建立新 Wait 在同一个 SQLite 事务中完成。事务失败时保留原 Wait，不发布请求。提交成功后才通知订阅者和调度器，返回值增加 `emitted_seq` 和 `emitted_ttl`。原子性只覆盖本地数据库，不能保证 MQTT 必达或外部任务仅执行一次。
+  - `since_seq`（可选）：显式值（含 0）优先。省略时，带 `emit` 的等待以 `emitted_seq` 为起点，独立等待默认回溯至本轮 `turn_start_seq`，以捕获同轮中已经到达的快速回执。事件匹配均使用严格大于起点的序号。
   - `timeout_sec` (`integer`, required，上限 `86400`)。
 - **组合与跨轮次语义**：若同时传入多个子句（如 `any_topics` + `obligations`），各非空子句之间取逻辑 **AND**。若在等待满足前该 Agent 因高优 `irq/critical/#` 被中途唤醒了一轮，只要该 Agent 在中断处理轮未调用新的 `aed_await` 覆盖，原未满足的 `armed` 等待继续保留生效。**调用立即返回** `{ "wait_id": "w_...", "armed_at_seq": 140, "note": "Finish your current turn cleanly; kernel will wake you when predicate holds." }`。
 
