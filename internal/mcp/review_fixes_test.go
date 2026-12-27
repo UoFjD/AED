@@ -127,3 +127,90 @@ func TestObligationResolveNormalizesPlainStringResult(t *testing.T) {
 		t.Fatalf("unexpected normalized result: %+v", got)
 	}
 }
+
+func TestObligationOpenInlinesSpecInEvent(t *testing.T) {
+	srv, st, _, _, _, _ := setupMCP(t)
+	ctx := context.Background()
+
+	opened, err := callJSON(t, srv, "arch", "aed_obligation", map[string]any{
+		"action":   "open",
+		"assignee": "worker",
+		"title":    "build varint",
+		"spec":     map[string]any{"package": "varint", "exports": []string{"EncodeUvarint"}},
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	oid := opened.(map[string]any)["id"].(string)
+
+	evs, err := st.ListEventsSince(ctx, "sys/obligation/"+oid, 0, 5)
+	if err != nil || len(evs) != 1 {
+		t.Fatalf("expected 1 open event, got %d err=%v", len(evs), err)
+	}
+	if !strings.Contains(evs[0].PayloadJSON, `"EncodeUvarint"`) {
+		t.Fatalf("expected open event to inline spec, got %s", evs[0].PayloadJSON)
+	}
+
+	// Oversized spec (>4KiB) must be truncated with inspect_uri instead of bloating wake frame.
+	bigSpec := map[string]any{"blob": strings.Repeat("x", 5000)}
+	openedBig, err := callJSON(t, srv, "arch", "aed_obligation", map[string]any{
+		"action":   "open",
+		"assignee": "worker",
+		"title":    "big task",
+		"spec":     bigSpec,
+	})
+	if err != nil {
+		t.Fatalf("open big: %v", err)
+	}
+	bigID := openedBig.(map[string]any)["id"].(string)
+	bigEvs, _ := st.ListEventsSince(ctx, "sys/obligation/"+bigID, 0, 5)
+	if len(bigEvs) != 1 || !strings.Contains(bigEvs[0].PayloadJSON, `"spec_truncated":true`) {
+		t.Fatalf("expected spec_truncated:true for >4KiB spec, got %+v", bigEvs)
+	}
+}
+
+func TestAwaitAtomicEmitSetsArmedAtSeq(t *testing.T) {
+	srv, st, _, _, _, _ := setupMCP(t)
+	ctx := context.Background()
+
+	// Invalid sub capability must fail BEFORE emitting the event.
+	if _, err := callJSON(t, srv, "worker", "aed_await", map[string]any{
+		"any_topics":  []string{"inbox/arch"},
+		"timeout_sec": 30,
+		"emit": map[string]any{
+			"topic":   "bus/job/run",
+			"payload": map[string]any{"should_not_emit": true},
+		},
+	}); err == nil {
+		t.Fatal("expected EPERM when worker lacks sub capability for inbox/arch")
+	}
+	if evs, _ := st.ListEventsSince(ctx, "bus/job/run", 0, 5); len(evs) != 0 {
+		t.Fatalf("emit must not execute when await validation fails; got %+v", evs)
+	}
+
+	// Valid atomic emit + await: emits event and sets armed_at_seq = emitted_seq.
+	res, err := callJSON(t, srv, "arch", "aed_await", map[string]any{
+		"any_topics":  []string{"bus/job/result"},
+		"timeout_sec": 30,
+		"emit": map[string]any{
+			"topic":   "bus/job/run",
+			"payload": map[string]any{"commit": "abc123"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("atomic emit+await failed: %v", err)
+	}
+	m := res.(map[string]any)
+	emittedSeq, ok := m["emitted_seq"].(int64)
+	if !ok || emittedSeq <= 0 {
+		t.Fatalf("expected positive emitted_seq, got %+v", m)
+	}
+	armedAt, _ := m["armed_at_seq"].(int64)
+	if armedAt != emittedSeq {
+		t.Fatalf("expected armed_at_seq=%v to match emitted_seq=%v", armedAt, emittedSeq)
+	}
+	evs, _ := st.ListEventsSince(ctx, "bus/job/run", 0, 5)
+	if len(evs) != 1 || evs[0].Seq != emittedSeq {
+		t.Fatalf("expected emitted bus/job/run at seq=%v, got %+v", emittedSeq, evs)
+	}
+}

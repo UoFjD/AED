@@ -141,7 +141,7 @@ func baseToolDefs() []ToolDef {
 		},
 		{
 			Name:        "aed_await",
-			Description: "Arm a level-triggered wakeup predicate (any_topics, all_topics, obligations, timeout_sec) and return immediately so you can finish your turn cleanly.",
+			Description: "Arm a level-triggered wakeup predicate (any_topics, all_topics, obligations, timeout_sec), optionally emitting an event atomically before arming at emitted_seq, and return immediately so you can finish your turn cleanly.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"timeout_sec"},
@@ -151,6 +151,18 @@ func baseToolDefs() []ToolDef {
 					"obligations": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"since_seq":   map[string]any{"type": "integer"},
 					"timeout_sec": map[string]any{"type": "integer"},
+					"emit": map[string]any{
+						"type":        "object",
+						"description": "Optional event to emit atomically before arming the wait at emitted_seq",
+						"properties": map[string]any{
+							"topic":          map[string]any{"type": "string"},
+							"payload":        map[string]any{},
+							"fence_resource": map[string]any{"type": "string"},
+							"fence_epoch":    map[string]any{"type": "integer"},
+							"reply_to":       map[string]any{"type": "string"},
+						},
+						"required": []string{"topic", "payload"},
+					},
 				},
 			},
 		},

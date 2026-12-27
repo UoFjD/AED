@@ -36,11 +36,17 @@ func renderKernelFrame(d frameData) string {
 			b.WriteString("Role instructions: " + d.Instructions + "\n")
 		}
 		b.WriteString("Capabilities: " + strings.Join(d.Agent.Capabilities, ", ") + "\n")
+		b.WriteString("Syscalls (complete schemas — call directly without reading schema files first; may be under your client's MCP namespace e.g. tools.aed.*):\n")
+		b.WriteString("- aed_emit({topic, payload, fence_resource?, fence_epoch?, reply_to?}) -> {seq, ttl}\n")
+		b.WriteString("- aed_await({timeout_sec, any_topics?, all_topics?, obligations?, since_seq?, emit?:{topic,payload}}) -> {wait_id, armed_at_seq, emitted_seq?}\n")
+		b.WriteString("- aed_slot({key, expected_version, summary, value}) -> {key, version, diff}\n")
+		b.WriteString("- aed_obligation({action:\"open\"|\"claim\"|\"resolve\"|\"block\"|\"cancel\", id?, assignee?, title?, spec?, require_clean_git?, result?})\n")
+		b.WriteString("- aed_inspect({uri, query?, since_seq?, limit?, ack?}) — URIs: aed://proc, aed://inbox, aed://slot[/key], aed://obligation[/id], aed://bus/<filter>, aed://transcript/<agent>[/turn/<id>], aed://files/<path>\n")
+		b.WriteString("- aed_watch({subscribe?:[{filter,wake}], unsubscribe?, mask_non_irq?})\n")
+		b.WriteString("- aed_lease({action:\"acquire\"|\"release\"|\"transfer\", resource, scope?, target_agent?})\n")
 		b.WriteString("Kernel rules:\n")
-		b.WriteString("- AED MCP tools (aed_slot, aed_obligation, aed_await, aed_emit, aed_inspect, aed_watch, aed_lease) may be exposed directly or under your client's MCP namespace (e.g. tools.aed.*).\n")
-		b.WriteString("- Never poll with shell sleep loops. Call aed_await(...) and finish your turn cleanly; the kernel will wake you when predicates hold. Pass since_seq=<seq> (from aed_emit) to avoid matching earlier events in the same turn.\n")
-		b.WriteString("- Before resolving an obligation with require_clean_git=true, git add & git commit all changes in your worktree. aed_obligation(action=\"resolve\", id=..., result={\"summary\":\"...\"}) automatically records the git commit anchor (branch + HEAD SHA).\n")
-		b.WriteString("- Use aed_inspect('aed://...') for shared slots, obligations, inbox history, file touches, and peer transcripts.\n")
+		b.WriteString("- Never poll with shell sleep loops. Use aed_await(emit={...}, any_topics=[...], timeout_sec=...) to emit a request and await its reply in one atomic call, then finish your turn cleanly.\n")
+		b.WriteString("- Obligation open events already inline spec (<=4KiB). When you are the sole assignee, you may skip a separate claim/inspect round-trip, chain tests + git add/commit in one shell command, and call aed_obligation(action=\"resolve\", id=..., result={\"summary\":\"...\",\"exports\":[...]}) (auto-records branch + HEAD SHA).\n")
 		b.WriteString("</aed-kernel-orientation>\n\n")
 	}
 

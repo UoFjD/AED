@@ -31,31 +31,29 @@ func (s *Server) currentTurnTTLAndID(agentID string) (turnID *int64, nextTTL int
 	return nil, 0, 0
 }
 
-func (s *Server) toolEmit(ctx context.Context, ag *store.Agent, raw json.RawMessage) (any, error) {
-	var in struct {
-		Topic         string          `json:"topic"`
-		Payload       json.RawMessage `json:"payload"`
-		FenceResource string          `json:"fence_resource"`
-		FenceEpoch    *int64          `json:"fence_epoch"`
-		ReplyTo       string          `json:"reply_to"`
-	}
-	if err := json.Unmarshal(raw, &in); err != nil {
-		return nil, fmt.Errorf("[EINVAL] invalid arguments: %v", err)
-	}
+type emitParams struct {
+	Topic         string          `json:"topic"`
+	Payload       json.RawMessage `json:"payload"`
+	FenceResource string          `json:"fence_resource"`
+	FenceEpoch    *int64          `json:"fence_epoch"`
+	ReplyTo       string          `json:"reply_to"`
+}
+
+func (s *Server) execEmit(ctx context.Context, ag *store.Agent, in emitParams) (int64, int, error) {
 	if in.Topic == "" {
-		return nil, fmt.Errorf("[EINVAL] topic is required")
+		return 0, 0, fmt.Errorf("[EINVAL] topic is required")
 	}
 	if in.Topic == "sys" || strings.HasPrefix(in.Topic, "sys/") {
-		return nil, fmt.Errorf("[EPERM] agents cannot emit to sys/#")
+		return 0, 0, fmt.Errorf("[EPERM] agents cannot emit to sys/#")
 	}
 	if !config.HasCapability(ag.Capabilities, "emit:"+in.Topic) {
-		return nil, fmt.Errorf("[EPERM] agent %q lacks emit capability for %q", ag.ID, in.Topic)
+		return 0, 0, fmt.Errorf("[EPERM] agent %q lacks emit capability for %q", ag.ID, in.Topic)
 	}
 	if len(in.Payload) == 0 {
-		return nil, fmt.Errorf("[EINVAL] payload is required")
+		return 0, 0, fmt.Errorf("[EINVAL] payload is required")
 	}
 	if len(in.Payload) > maxEmitPayloadBytes {
-		return nil, fmt.Errorf("[EINVAL] payload too large (%d bytes > 32KiB); write heavy data to a file or slot", len(in.Payload))
+		return 0, 0, fmt.Errorf("[EINVAL] payload too large (%d bytes > 32KiB); write heavy data to a file or slot", len(in.Payload))
 	}
 
 	turnID, nextTTL, _ := s.currentTurnTTLAndID(ag.ID)
@@ -71,11 +69,23 @@ func (s *Server) toolEmit(ctx context.Context, ag *store.Agent, raw json.RawMess
 		PayloadJSON:     string(in.Payload),
 	})
 	if err != nil {
+		return 0, 0, err
+	}
+	return res.Event.Seq, res.Event.GroundingTTL, nil
+}
+
+func (s *Server) toolEmit(ctx context.Context, ag *store.Agent, raw json.RawMessage) (any, error) {
+	var in emitParams
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, fmt.Errorf("[EINVAL] invalid arguments: %v", err)
+	}
+	seq, ttl, err := s.execEmit(ctx, ag, in)
+	if err != nil {
 		return nil, err
 	}
 	return map[string]any{
-		"seq": res.Event.Seq,
-		"ttl": res.Event.GroundingTTL,
+		"seq": seq,
+		"ttl": ttl,
 	}, nil
 }
 
@@ -123,11 +133,12 @@ func (s *Server) toolWatch(ctx context.Context, ag *store.Agent, raw json.RawMes
 
 func (s *Server) toolAwait(ctx context.Context, ag *store.Agent, raw json.RawMessage) (any, error) {
 	var in struct {
-		AnyTopics   []string `json:"any_topics"`
-		AllTopics   []string `json:"all_topics"`
-		Obligations []string `json:"obligations"`
-		SinceSeq    *int64   `json:"since_seq"`
-		TimeoutSec  int      `json:"timeout_sec"`
+		AnyTopics   []string    `json:"any_topics"`
+		AllTopics   []string    `json:"all_topics"`
+		Obligations []string    `json:"obligations"`
+		SinceSeq    *int64      `json:"since_seq"`
+		TimeoutSec  int         `json:"timeout_sec"`
+		Emit        *emitParams `json:"emit"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, fmt.Errorf("[EINVAL] invalid arguments: %v", err)
@@ -155,9 +166,22 @@ func (s *Server) toolAwait(ctx context.Context, ag *store.Agent, raw json.RawMes
 			armedTTL = curTTL
 		}
 	}
+
+	var emittedSeq int64
+	var emittedTTL int
+	if in.Emit != nil {
+		seq, ttl, err := s.execEmit(ctx, ag, *in.Emit)
+		if err != nil {
+			return nil, err
+		}
+		emittedSeq = seq
+		emittedTTL = ttl
+		armedAt = seq
+	}
+
 	if in.SinceSeq != nil {
 		armedAt = *in.SinceSeq
-	} else if !hasTurn {
+	} else if in.Emit == nil && !hasTurn {
 		armedAt, _ = s.store.LatestSeq(ctx)
 	}
 
@@ -180,11 +204,16 @@ func (s *Server) toolAwait(ctx context.Context, ag *store.Agent, raw json.RawMes
 	if s.tc != nil {
 		s.tc.TriggerReconcile()
 	}
-	return map[string]any{
+	out := map[string]any{
 		"wait_id":      waitID,
 		"armed_at_seq": armedAt,
 		"note":         "Finish your current turn cleanly; kernel will wake you when predicate holds.",
-	}, nil
+	}
+	if in.Emit != nil {
+		out["emitted_seq"] = emittedSeq
+		out["emitted_ttl"] = emittedTTL
+	}
+	return out, nil
 }
 
 func (s *Server) toolSlot(ctx context.Context, ag *store.Agent, raw json.RawMessage) (any, error) {
@@ -301,14 +330,23 @@ func (s *Server) toolObligation(ctx context.Context, ag *store.Agent, raw json.R
 			return nil, err
 		}
 
-		evPayload, _ := json.Marshal(map[string]any{
+		openPayload := map[string]any{
 			"id":                id,
 			"action":            "open",
 			"issuer":            ag.ID,
 			"assignee":          in.Assignee,
 			"title":             in.Title,
 			"require_clean_git": reqClean,
-		})
+		}
+		if len(specStr) > 0 && specStr != "{}" {
+			if len(specStr) <= 4096 {
+				openPayload["spec"] = json.RawMessage(specStr)
+			} else {
+				openPayload["spec_truncated"] = true
+				openPayload["inspect_uri"] = "aed://obligation/" + id
+			}
+		}
+		evPayload, _ := json.Marshal(openPayload)
 		res, err := s.hub.Ingress(ctx, hub.IngressRequest{
 			Topic:           "sys/obligation/" + id,
 			EffectiveTarget: effTarget,
