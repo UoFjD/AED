@@ -44,6 +44,7 @@ func Open(dbPath string) (*Store, error) {
 		`ALTER TABLE turns ADD COLUMN wake_type TEXT`,
 		`ALTER TABLE turns ADD COLUMN wait_id TEXT`,
 		`ALTER TABLE turns ADD COLUMN human_prompt TEXT`,
+		`ALTER TABLE waits ADD COLUMN armed_ttl INTEGER NOT NULL DEFAULT 0`,
 	} {
 		_, _ = wdb.Exec(stmt)
 	}

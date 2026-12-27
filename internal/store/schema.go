@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS waits (
     id                  TEXT PRIMARY KEY,
     agent_id            TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
     armed_at_seq        INTEGER NOT NULL,
+    armed_ttl           INTEGER NOT NULL DEFAULT 0,
     any_filters_json    TEXT,
     all_filters_json    TEXT,
     obligation_ids_json TEXT,

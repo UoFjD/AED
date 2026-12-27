@@ -145,16 +145,19 @@ func (s *Server) toolAwait(ctx context.Context, ag *store.Agent, raw json.RawMes
 	}
 
 	var armedAt int64
+	var armedTTL int
+	var hasTurn bool
+	if s.tc != nil {
+		_, startSeq, curTTL, ok := s.tc.ActiveTurn(ag.ID)
+		if ok {
+			hasTurn = true
+			armedAt = startSeq
+			armedTTL = curTTL
+		}
+	}
 	if in.SinceSeq != nil {
 		armedAt = *in.SinceSeq
-	} else if _, startSeq, _, ok := func() (int64, int64, int, bool) {
-		if s.tc == nil {
-			return 0, 0, 0, false
-		}
-		return s.tc.ActiveTurn(ag.ID)
-	}(); ok {
-		armedAt = startSeq
-	} else {
+	} else if !hasTurn {
 		armedAt, _ = s.store.LatestSeq(ctx)
 	}
 
@@ -164,6 +167,7 @@ func (s *Server) toolAwait(ctx context.Context, ag *store.Agent, raw json.RawMes
 		ID:            waitID,
 		AgentID:       ag.ID,
 		ArmedAtSeq:    armedAt,
+		ArmedTTL:      armedTTL,
 		AnyFilters:    in.AnyTopics,
 		AllFilters:    in.AllTopics,
 		ObligationIDs: in.Obligations,

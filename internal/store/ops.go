@@ -556,9 +556,9 @@ func (s *Store) CreateWait(ctx context.Context, w Wait) error {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO waits(id, agent_id, armed_at_seq, any_filters_json, all_filters_json, obligation_ids_json, deadline_ms, status, triggered_by_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		w.ID, w.AgentID, w.ArmedAtSeq, string(anyJSON), string(allJSON), string(oblJSON),
+		INSERT INTO waits(id, agent_id, armed_at_seq, armed_ttl, any_filters_json, all_filters_json, obligation_ids_json, deadline_ms, status, triggered_by_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		w.ID, w.AgentID, w.ArmedAtSeq, w.ArmedTTL, string(anyJSON), string(allJSON), string(oblJSON),
 		nullInt64(w.DeadlineMS), w.Status, nullStr(w.TriggeredBy), w.CreatedAt,
 	)
 	if err != nil {
@@ -572,11 +572,11 @@ func (s *Store) ListArmedWaits(ctx context.Context, agentID string) ([]Wait, err
 	var err error
 	if agentID == "" {
 		rows, err = s.rdb.QueryContext(ctx, `
-			SELECT id, agent_id, armed_at_seq, any_filters_json, all_filters_json, obligation_ids_json, deadline_ms, status, triggered_by_json, created_at
+			SELECT id, agent_id, armed_at_seq, armed_ttl, any_filters_json, all_filters_json, obligation_ids_json, deadline_ms, status, triggered_by_json, created_at
 			FROM waits WHERE status = 'armed' ORDER BY created_at ASC`)
 	} else {
 		rows, err = s.rdb.QueryContext(ctx, `
-			SELECT id, agent_id, armed_at_seq, any_filters_json, all_filters_json, obligation_ids_json, deadline_ms, status, triggered_by_json, created_at
+			SELECT id, agent_id, armed_at_seq, armed_ttl, any_filters_json, all_filters_json, obligation_ids_json, deadline_ms, status, triggered_by_json, created_at
 			FROM waits WHERE status = 'armed' AND agent_id = ? ORDER BY created_at ASC`, agentID)
 	}
 	if err != nil {
@@ -588,7 +588,7 @@ func (s *Store) ListArmedWaits(ctx context.Context, agentID string) ([]Wait, err
 		var w Wait
 		var anyS, allS, oblS, trig sql.NullString
 		var dl sql.NullInt64
-		if err := rows.Scan(&w.ID, &w.AgentID, &w.ArmedAtSeq, &anyS, &allS, &oblS, &dl, &w.Status, &trig, &w.CreatedAt); err != nil {
+		if err := rows.Scan(&w.ID, &w.AgentID, &w.ArmedAtSeq, &w.ArmedTTL, &anyS, &allS, &oblS, &dl, &w.Status, &trig, &w.CreatedAt); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(anyS.String), &w.AnyFilters)

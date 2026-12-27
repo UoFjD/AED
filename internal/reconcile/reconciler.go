@@ -315,6 +315,7 @@ type wakeCandidate struct {
 	agent       store.Agent
 	wakeType    string
 	waitID      string
+	armedTTL    int
 	events      []store.Event
 	fast        bool
 	timeoutWait bool
@@ -458,6 +459,7 @@ func (r *Reconciler) evaluateAgent(ctx context.Context, ag store.Agent, now int6
 				agent:       ag,
 				wakeType:    wt,
 				waitID:      w.ID,
+				armedTTL:    w.ArmedTTL,
 				events:      evs,
 				fast:        true,
 				timeoutWait: timedOut,
@@ -819,11 +821,13 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) {
 			}
 		}
 	} else if cand.timeoutWait {
-		if inheritedTTL == 0 {
-			inheritedTTL = 1
+		if inheritedTTL == 0 && cand.armedTTL > 0 {
+			inheritedTTL = cand.armedTTL - 1
 		}
 	} else if cand.wakeType == "await_triggered" && inheritedTTL == 0 {
-		inheritedTTL = 1
+		if cand.armedTTL > 0 {
+			inheritedTTL = cand.armedTTL - 1
+		}
 	}
 
 	trigBy := ""

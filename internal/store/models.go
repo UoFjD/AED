@@ -64,6 +64,7 @@ type Wait struct {
 	ID            string   `json:"id"`
 	AgentID       string   `json:"agent_id"`
 	ArmedAtSeq    int64    `json:"armed_at_seq"`
+	ArmedTTL      int      `json:"armed_ttl"`
 	AnyFilters    []string `json:"any_filters,omitempty"`
 	AllFilters    []string `json:"all_filters,omitempty"`
 	ObligationIDs []string `json:"obligation_ids,omitempty"`

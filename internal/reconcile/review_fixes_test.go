@@ -10,6 +10,8 @@ import (
 
 	"github.com/aed-runtime/aed/internal/config"
 	"github.com/aed-runtime/aed/internal/hub"
+	"github.com/aed-runtime/aed/internal/mcp"
+	"github.com/aed-runtime/aed/internal/reconcile"
 	"github.com/aed-runtime/aed/internal/store"
 )
 
@@ -144,4 +146,124 @@ func TestReconcilerStoppedAgentArmedWaitDoesNotBlockDeadlock(t *testing.T) {
 		return len(evs) == 1 && runner.turnCount("arch") >= 1
 	})
 	_ = json.Marshal
+}
+
+// Regression: wait_timeout must inherit (armingTTL - 1) instead of hardcoding 1,
+// so a Master woken by await_timeout can emit a recovery nudge to a stuck worker
+// while repeated timeouts still strictly decay TTL toward 0.
+func TestReconcilerWaitTimeoutInheritsDecayedTTL(t *testing.T) {
+	agents := map[string]config.AgentConfig{
+		"arch": {
+			Capabilities:  []string{"emit:inbox/#", "sub:#", "wake:#"},
+			Subscriptions: []config.SubscriptionConfig{{Filter: "inbox/master", Wake: true}},
+		},
+		"worker": {
+			Capabilities:  []string{"emit:bus/#", "sub:#"},
+			Subscriptions: []config.SubscriptionConfig{{Filter: "inbox/worker", Wake: true}},
+		},
+	}
+	st, hb, rec, runner := setupReconcilerEnv(t, 50, agents)
+	ctx := context.Background()
+
+	mcpSrv := mcp.New(&config.Config{
+		Instance: config.InstanceConfig{MaxGroundingTTL: 8, DefaultLeaseTTLSec: 60},
+		Agents:   agents,
+	}, st, hb, rec, nil)
+
+	var archTimeoutTTL atomic.Int64
+	var workerWakeTTL atomic.Int64
+	runner.handler = func(ctx context.Context, in reconcile.TurnInput) (*reconcile.TurnOutput, error) {
+		switch in.AgentID {
+		case "arch":
+			if in.TurnNumber == 1 {
+				if _, err := mcpSrv.CallTool(ctx, "arch", "aed_await", json.RawMessage(`{"any_topics":["bus/never"],"timeout_sec":1}`)); err != nil {
+					t.Errorf("aed_await: %v", err)
+				}
+			} else if in.TurnNumber == 2 {
+				archTimeoutTTL.Store(int64(in.InheritedTTL))
+				if _, err := mcpSrv.CallTool(ctx, "arch", "aed_emit", json.RawMessage(`{"topic":"inbox/worker","payload":{"nudge":true}}`)); err != nil {
+					t.Errorf("aed_emit recovery nudge: %v", err)
+				}
+			}
+		case "worker":
+			workerWakeTTL.Store(int64(in.InheritedTTL))
+		}
+		return &reconcile.TurnOutput{StopReason: "end_turn", AgentText: "ok"}, nil
+	}
+
+	if _, err := hb.Ingress(ctx, hub.IngressRequest{
+		Topic:       "inbox/master",
+		Sender:      "human:cli",
+		PayloadJSON: `{"task":"start"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, 5*time.Second, "arch timeout recovery wakes worker", func() bool {
+		return runner.turnCount("arch") >= 2 && runner.turnCount("worker") >= 1
+	})
+
+	if got := archTimeoutTTL.Load(); got != 7 {
+		t.Fatalf("arch wait_timeout InheritedTTL = %d, want 7 (arming 8 - 1)", got)
+	}
+	if got := workerWakeTTL.Load(); got != 6 {
+		t.Fatalf("worker recovery wake InheritedTTL = %d, want 6 (7 - 1)", got)
+	}
+}
+
+// Repeated wait_timeout without fresh grounding must decay TTL all the way to 0 (no infinite loop).
+func TestReconcilerWaitTimeoutDecaysToZero(t *testing.T) {
+	agents := map[string]config.AgentConfig{
+		"arch": {
+			Capabilities:  []string{"emit:inbox/#", "sub:#"},
+			Subscriptions: []config.SubscriptionConfig{{Filter: "inbox/master", Wake: true}},
+		},
+	}
+	st, hb, rec, runner := setupReconcilerEnv(t, 50, agents)
+	ctx := context.Background()
+
+	mcpSrv := mcp.New(&config.Config{
+		Instance: config.InstanceConfig{MaxGroundingTTL: 8, DefaultLeaseTTLSec: 60},
+		Agents:   agents,
+	}, st, hb, rec, nil)
+
+	var ttls [2]atomic.Int64
+	ttls[0].Store(-1)
+	ttls[1].Store(-1)
+	runner.handler = func(ctx context.Context, in reconcile.TurnInput) (*reconcile.TurnOutput, error) {
+		if in.TurnNumber == 1 {
+			if _, err := mcpSrv.CallTool(ctx, "arch", "aed_await", json.RawMessage(`{"any_topics":["bus/never"],"timeout_sec":1}`)); err != nil {
+				t.Errorf("aed_await 1: %v", err)
+			}
+		} else if in.TurnNumber == 2 {
+			ttls[0].Store(int64(in.InheritedTTL))
+			if _, err := mcpSrv.CallTool(ctx, "arch", "aed_await", json.RawMessage(`{"any_topics":["bus/never"],"timeout_sec":1}`)); err != nil {
+				t.Errorf("aed_await 2: %v", err)
+			}
+		} else if in.TurnNumber == 3 {
+			ttls[1].Store(int64(in.InheritedTTL))
+		}
+		return &reconcile.TurnOutput{StopReason: "end_turn", AgentText: "ok"}, nil
+	}
+
+	ttl1 := 1
+	if _, err := hb.Ingress(ctx, hub.IngressRequest{
+		Topic:        "inbox/master",
+		Sender:       "agent:peer",
+		GroundingTTL: &ttl1,
+		PayloadJSON:  `{"task":"low_ttl"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, 5*time.Second, "two timeouts complete", func() bool {
+		return runner.turnCount("arch") >= 3
+	})
+
+	if got := ttls[0].Load(); got != 0 {
+		t.Fatalf("first wait_timeout from TTL=1 got InheritedTTL=%d, want 0", got)
+	}
+	if got := ttls[1].Load(); got != 0 {
+		t.Fatalf("second wait_timeout from TTL=0 got InheritedTTL=%d, want 0", got)
+	}
 }
