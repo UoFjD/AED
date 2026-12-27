@@ -269,7 +269,7 @@ func TestRenderKernelFrameOrientationIncludesSyscallHints(t *testing.T) {
 		SeqNow:     1,
 		MaxTTL:     8,
 	})
-	for _, want := range []string{"without reading schema files", "emit?:{topic,payload}", "tools.aed.*", "exports", "HEAD SHA"} {
+	for _, want := range []string{"without reading schema files", "emit?:{topic,payload}", "literal aed_ prefix", "exports", "HEAD SHA"} {
 		if !slices.Contains([]bool{true}, containsSubstr(out, want)) {
 			t.Fatalf("orientation missing %q:\n%s", want, out)
 		}

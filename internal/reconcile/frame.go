@@ -36,7 +36,7 @@ func renderKernelFrame(d frameData) string {
 			b.WriteString("Role instructions: " + d.Instructions + "\n")
 		}
 		b.WriteString("Capabilities: " + strings.Join(d.Agent.Capabilities, ", ") + "\n")
-		b.WriteString("Syscalls (complete schemas — call directly without reading schema files first; may be under your client's MCP namespace e.g. tools.aed.*):\n")
+		b.WriteString("Syscalls (complete schemas — call directly without reading schema files first). Keep the literal aed_ prefix. Use the exact tool identifiers exposed by your client (do not guess namespaces):\n")
 		b.WriteString("- aed_emit({topic, payload, fence_resource?, fence_epoch?, reply_to?}) -> {seq, ttl}\n")
 		b.WriteString("- aed_await({timeout_sec, any_topics?, all_topics?, obligations?, since_seq?, emit?:{topic,payload}}) -> {wait_id, armed_at_seq, emitted_seq?}\n")
 		b.WriteString("- aed_slot({key, expected_version, summary, value}) -> {key, version, diff}\n")
