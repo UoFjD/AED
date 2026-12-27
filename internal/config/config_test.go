@@ -188,3 +188,13 @@ func TestResolvePathsShortSocketUnderSunPathLimit(t *testing.T) {
 		t.Fatalf("RunLink = %q", paths.RunLink)
 	}
 }
+
+func TestRejectRedirectedStateDirectory(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.Symlink(t.TempDir(), filepath.Join(ws, ".aed")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.ResolvePaths(ws); err == nil {
+		t.Fatal("accepted redirected state directory")
+	}
+}

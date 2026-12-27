@@ -330,6 +330,31 @@ func TestPermissionAutoWorktreeAndDelegateDualRaceAndCrashRecovery(t *testing.T)
 		t.Fatal(err)
 	}
 
+	t.Run("spawn inherits deny and retains workspace", func(t *testing.T) {
+		_, err := pool.Spawn(ctx, "crash_ag", mcp.SpawnRequest{Name: "child", Mode: "perm", Worktree: "isolated", MaxTurns: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		turn, err := st.StartTurn(ctx, "child", nil, 8, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := pool.RunTurn(ctx, reconcile.TurnInput{TurnID: turn.ID, AgentID: "child", TurnNumber: 1, Prompt: "test perms"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out.AgentText, `"optionId":"allow_once"`) {
+			t.Error("child bypassed deny")
+		}
+		child, err := st.GetAgent(ctx, "child")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool.HandleAgentExpired(ctx, *child)
+		if _, err = os.Stat(child.WorktreePath); err != nil {
+			t.Error(err)
+		}
+	})
 	// 1. auto_worktree: allows inside worktree, denies outside worktree
 	t1, _ := st.StartTurn(ctx, "auto_ag", nil, 8, nil)
 	out, err := pool.RunTurn(ctx, reconcile.TurnInput{TurnID: t1.ID, AgentID: "auto_ag", TurnNumber: 1, Prompt: "test perms"})
@@ -340,7 +365,7 @@ func TestPermissionAutoWorktreeAndDelegateDualRaceAndCrashRecovery(t *testing.T)
 		t.Fatalf("expected inside=allow_once and outside=reject_once, got: %s", out.AgentText)
 	}
 
-	// 2. delegate: dual-race approval via MQTT human/reply/<req_id>
+	// 2. delegate: approval via local human/reply/<req_id>
 	permSub, cancelSub := hb.SubscribeEvents("human/permission/#")
 	defer cancelSub()
 	go func() {
@@ -348,7 +373,7 @@ func TestPermissionAutoWorktreeAndDelegateDualRaceAndCrashRecovery(t *testing.T)
 			reqID := strings.TrimPrefix(ev.Topic, "human/permission/")
 			_, _ = hb.Ingress(context.Background(), hub.IngressRequest{
 				Topic:       "human/reply/" + reqID,
-				Sender:      "human:mqtt",
+				Sender:      "human:cli",
 				PayloadJSON: `{"allow":true}`,
 			})
 		}
@@ -359,7 +384,7 @@ func TestPermissionAutoWorktreeAndDelegateDualRaceAndCrashRecovery(t *testing.T)
 		t.Fatalf("del_ag RunTurn: %v", err)
 	}
 	if strings.Count(out2.AgentText, `"optionId":"allow_once"`) != 2 {
-		t.Fatalf("expected both delegated permissions approved via MQTT reply, got: %s", out2.AgentText)
+		t.Fatalf("expected both delegated permissions approved via control plane, got: %s", out2.AgentText)
 	}
 
 	// 3. crash recovery: first prompt crashes child; pool auto-restarts and flags recovery notice

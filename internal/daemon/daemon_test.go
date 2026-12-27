@@ -56,6 +56,7 @@ command = "` + mockBin + `"
 args = ["-acp-mcp", "-scenario=echo"]
 
 [agents.arch]
+model = "unsupported-model"
 preset = "mock"
 autostart = true
 worktree = "shared"
@@ -145,6 +146,10 @@ func TestDaemonFlockExclusivityAndRunSockRPCRoundtrips(t *testing.T) {
 		t.Fatalf("unexpected status: %+v", st)
 	}
 
+	raw, _ := json.Marshal(st)
+	if !strings.Contains(string(raw), "unconfirmed") || !strings.Contains(string(raw), "unsupported-model") || !strings.Contains(string(raw), "unsupported selection") || strings.Contains(string(raw), "hidden-value") {
+		t.Errorf("missing or unsafe adapter diagnostics: %s", raw)
+	}
 	// Sub stream + pub roundtrip
 	subCtx, subCancel := context.WithCancel(ctx)
 	defer subCancel()

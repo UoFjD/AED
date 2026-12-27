@@ -25,14 +25,15 @@ type rpcResp struct {
 }
 
 type StatusResult struct {
-	Instance           string                      `json:"instance"`
-	Flatlined          bool                        `json:"flatlined"`
-	Master             *store.Lease                `json:"master"`
-	Agents             []store.Agent               `json:"agents"`
-	Leases             []store.Lease               `json:"leases"`
-	OpenObligations    []store.Obligation          `json:"open_obligations"`
-	PendingPermissions []harness.PermissionRequest `json:"pending_permissions"`
-	LatestSeq          int64                       `json:"latest_seq"`
+	Adapters           map[string]harness.AdapterStatus `json:"adapters,omitempty"`
+	Instance           string                           `json:"instance"`
+	Flatlined          bool                             `json:"flatlined"`
+	Master             *store.Lease                     `json:"master"`
+	Agents             []store.Agent                    `json:"agents"`
+	Leases             []store.Lease                    `json:"leases"`
+	OpenObligations    []store.Obligation               `json:"open_obligations"`
+	PendingPermissions []harness.PermissionRequest      `json:"pending_permissions"`
+	LatestSeq          int64                            `json:"latest_seq"`
 }
 
 type HistoryTurn struct {
@@ -307,6 +308,7 @@ func (d *Daemon) rpcStatus(ctx context.Context) (*StatusResult, error) {
 	claimedO, _ := d.store.ListObligations(ctx, "claimed", "")
 	latestSeq, _ := d.store.LatestSeq(ctx)
 	return &StatusResult{
+		Adapters:           d.pool.AdapterStatuses(),
 		Instance:           d.cfg.Instance.Name,
 		Flatlined:          d.rec.IsFlatlined(),
 		Master:             master,

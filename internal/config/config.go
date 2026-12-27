@@ -203,6 +203,13 @@ func ResolvePaths(workspaceAbs string) (Paths, error) {
 		rtDir = filepath.Join(os.TempDir(), fmt.Sprintf("aed-%d", os.Getuid()), hash16)
 	}
 	stateDir := filepath.Join(abs, ".aed")
+	if info, err := os.Lstat(stateDir); err == nil {
+		if !info.IsDir() {
+			return Paths{}, fmt.Errorf("state directory must be a real directory: %s", stateDir)
+		}
+	} else if !os.IsNotExist(err) {
+		return Paths{}, err
+	}
 
 	return Paths{
 		WorkspaceAbs:  abs,

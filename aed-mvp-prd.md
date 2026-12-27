@@ -39,7 +39,7 @@
 ### 2.2 MQTT 接入鉴权与外部身份映射
 - **Unix Socket（`mqtt.sock`）**：依赖外层运行时目录 `0700` VFS 权限与 `SO_PEERCRED`，**免密直连**（保障本机一行 `mosquitto_pub --unix ...` 零配置可用）。连接身份映射为 `ext:<mqtt_username || mqtt_client_id || "local">`。
 - **TCP 监听（`tcp_listen` 非空时）**：强制校验 MQTT `Password == .aed/mqtt.token`（常量时间比较），通过后映射为 `ext:<mqtt_username || mqtt_client_id>`。
-- **外部客户端默认 ACL**：禁止向 `sys/#` 发布；允许订阅 `#`；允许向 `bus/#`、`inbox/#`、`human/reply/#`、`irq/#` 发布。
+- **外部客户端默认 ACL**：只允许向 `bus/#`、`inbox/#`、`irq/#` 发布。可以订阅 `#`，不能通过 MQTT 发布审批答复。
 - **单向入站脊柱（防 Mochi Hook 递归与双写）**：所有内部生产者（MCP 工具、`aed pub`、`aed acp`、内核事件）统一先调用 Go `hub.Ingress()` 完成校验与 SQLite `INSERT` 拿 `seq`，再调 Mochi `InlineClient` 向外广播（Wire 报文保持**原始 `payload_json`**，元数据写入 MQTT v5 User Properties，不包裹私有外层 JSON）；Mochi `OnPublish` 钩子遇到 `cl.Inline == true` 直接放行，仅拦截外部客户端报文送入 `hub.Ingress()`。高频状态心跳 `sys/agent/<id>/state` 仅发 MQTT Retained 报文，不写入 `events` 表、不消耗 `seq`。
 
 ---
@@ -345,7 +345,7 @@ CREATE INDEX idx_file_touches_path ON file_touches(file_path, turn_id DESC);
   - `open` 时：若 `assignee` 为内部 Agent，事件 `sys/obligation/<id>` 自动设置 `effective_target = assignee`（隐式触发被委派方唤醒）；若 `assignee == "ext:<group>"`，同时发布至 `bus/obligation/ext/<group>` 供外部 MQTT Worker 订阅接单。
   - `resolve` / `block` / `cancel` 时：事件自动设置 `effective_target = issuer`（即便派单方未显式保持 `aed_await`，也会作为定向回执唤醒 `issuer`；若派单方装填了 `aed_await(obligations=[id])` 则合并为同一次唤醒）。
   - 同样地，任何发往 `inbox/master` 的事件在 `Ingress()` 中动态解析当前 `role/master` 持有者写入 `events.effective_target`（MQTT Wire 上保留原主题并同时转发 `inbox/<holder>`）；`Reconcile()` 与 `aed://inbox` 始终将 `effective_target == agent.id` 视为必达唤醒命中，保证 Master Pivot 后零黑洞路由。
-- **关键 Git 校验**：当 `action == "resolve"` 且 `require_clean_git == 1` 时，Runtime 当场检查调用者 Worktree 的完整 `git status --porcelain`（**包含非 gitignore 的新建未跟踪文件 `??`**，远程 `ssh://` 节点通过 `ssh <host> git -C <remote_worktree> status --porcelain` 执行）；若输出非空，**拒绝结单并返回 `[EDIRTY_WORKTREE] uncommitted or untracked files in ...; git add & commit first`**。成功后自动将当前真实 `Git Anchor` 写入 `resolved_git_json`。
+- **关键 Git 校验**：当 `action == "resolve"` 且 `require_clean_git == 1` 时，Runtime 当场检查调用者 Worktree 的完整 `git status --porcelain`（**包含非 gitignore 的新建未跟踪文件 `??`**，远程 `ssh://` 节点通过 `ssh <host> git -C <remote_worktree> status --porcelain` 执行）；若输出非空，**拒绝结单并返回 `[EDIRTY_WORKTREE] uncommitted or untracked files in ...; git add & commit first`**。必须成功采样干净且带有提交 SHA 的 `Git Anchor` 才能结单，并写入 `resolved_git_json`。
 
 ### 5.7 `aed_lease`
 - **入参**：`action` (`"acquire" | "release" | "transfer"`), `resource` (`string`), `scope` (`"turn" | integer` 秒数), `target_agent` (`string`, `transfer` 时必填)。
@@ -358,7 +358,7 @@ CREATE INDEX idx_file_touches_path ON file_touches(file_path, turn_id DESC);
 - **内核强制约束（严格维持 `1 Agent = 1 独立 OS 子进程` 不变量）**：
   1. 校验 `capabilities` 中每一项均为调用者自身权限的模式子集（否则 `[EPERM]`）；`max_children=N` 限制的是**当前并发存活子进程数**（若子进程被赋予 `spawn:max_children=k`，从父节点的并发子槽位中扣减）。
   2. 从调用者剩余 `max_turns` 中直接划拨 `child.max_turns`（调用者自身可用配额同步扣减，子进程退出后未用完的余额退回父节点）；`initial_prompt` 作为首条 `inbox/<child>` 事件入库唤醒子进程。
-  3. `worktree == "isolated"` 时自动执行 `git worktree add -b aed/<name> .aed/worktrees/<name> HEAD`；子进程到期或停止销毁时执行 `git worktree remove --force .aed/worktrees/<name>`，**但保留 Git 分支 `aed/<name>`** 以便父节点检阅或合并其 Commit SHA。
+  3. `worktree == "isolated"` 时自动执行 `git worktree add -b aed/<name> .aed/worktrees/<name> HEAD`。子进程继承父进程的审批模式。启动失败、到期、预算耗尽和停止均保留目录与分支，清理由用户显式执行。复用目录前核对实际路径、Git 注册记录和分支。`.aed` 和 `.aed/worktrees` 必须为真实目录。
   4. `mode == "fork_self"` 时：在目标 Worktree 目录启动**全新** ACP 子进程；若该 Preset 支持跨进程 `session/fork`（基于本地持久化会话 ID），直接 fork 父会话上下文；若该 Preset 不支持跨进程 fork，则自动降级为 `session/new` 并在首轮信封中自动注入父节点最近摘要与 `aed://transcript/<parent_id>` 取证指引，绝不将两个逻辑 Agent 复用到同一个 stdio 进程上。
 
 ---
@@ -427,6 +427,8 @@ stateDiagram-v2
 启动子进程（`cmd.Dir = agent.worktree_path`，远程节点通过 `ssh -o ExitOnForwardFailure=yes -R <remote_sock>:<local_run_sock> <host> "cd <remote_workspace> && ..."`）并执行 ACP `initialize`：
 - **`clientCapabilities` 声明为 `{}`（空能力集）**：**故意不声明宿主代管 `fs/*` 与 `terminal/*`**，迫使四大 CLI 直接使用各自内置的原生文件系统与 Shell 执行器在所属 `worktree_path`（及远程主机本地环境）就地执行命令，避免跨 SSH 反向代理本地文件/终端的错位灾难。`file_touches` 表由 ACP `session/update` 中的 `tool_call.locations` **结合** `OnTurnEnd` 前后 `git status/diff` 变更列表共同提取。
 - **`permission_mode = "auto_worktree"` 判定细则**：自动批准所有只读请求、工作目录位于该 Agent Worktree 内的 Shell/Terminal 执行（确保 Agent 可自主执行测试与 `git add/commit`），以及目标路径全部落在 `agent.worktree_path` 内的文件写请求；凡明确指向 `agent.worktree_path` 之外的文件写操作一律拒绝。
+- **信任边界**：Shell 执行请求须显式提供工作目录，缺失时拒绝自动批准。目录检查无法约束命令的全部副作用。同 UID 的 Agent 和管理端属于同一信任域，不可信代码需另外隔离。
+- **诊断**：`aed status` 显示显式请求模型和选型结果。`accepted` 表示适配器接受请求，`unconfirmed` 表示未确认，仍可能使用默认模型。每次启动在内存保留最近 64 KiB 标准错误，状态最多返回末尾 8 行，每行截取 512 字节，按常见凭据特征遮盖。分享前仍需检查敏感信息。
 - **首轮内核协议引导（`<aed-kernel-orientation>`）**：因各 CLI 的 `systemPrompt` 扩展字段不统一，Runtime 在每个 Agent 的 **`Turn #1`** 首部一次性注入 `<aed-kernel-orientation>`（附上 `aed.toml` 中的 `instructions`、当前身份与权限列表，并明确铁律：*禁止在 bash 中跑 `sleep` 轮询，等待外部或他人结果必须调 `aed_await` 并结束当前 Turn；结单 `resolve` 前必须 `git commit`*）。
 - **MCP 注入协商**：
   1. **支持 `mcpCapabilities.acp == true`**（如 `codex-acp`、`claude-agent-acp`）：在 `session/new` 中直接注入 `{"type": "acp", "name": "aed", "serverId": "aed:<agent_id>"}`。
@@ -438,7 +440,7 @@ stateDiagram-v2
 - **非破坏性附着（类 `tmux attach`）**：外部 IDE/Alma 连接后无论调用 `session/new` 还是 `session/load`，均**非破坏性地附着**到实例唯一的外部主控逻辑会话，绝不重置当前 Master 的上下文。
 - **并发排队与取消边界**：收到外部 IDE 的 `session/prompt` 时，若当前 `role/master` 处于 `Idle` 则立即执行并实时流式回传 `session/update`；若 Master 正忙于后台自主 Turn，则将该人类输入排入最高优队首并保持外部 `session/prompt` RPC 挂起，待当前后台 Turn 结束后紧接着执行人类 Turn 并流式返回。用户在 IDE 点击停止（发出 `session/cancel`）**仅取消 Master 当前正在执行的 Turn**，不影响其他后台 Worker（全局急停需显式执行 `aed flatline`）。
 - **严禁非法悬空推送（Unsolicited Updates）**：当外部 IDE 没有在途的 `session/prompt` RPC 时，即使 Master 在后台被 MQTT 唤醒执行了自主轮次，`aed acp` **也不向空闲 stdio 管道裸推悬空 `session/update`**（防止违反客户端状态机）；后台新增的 Master 轮次完整保存在 SQLite 中——客户端重连调 `session/load` 时按实例时间轴完整回放（跨 Master Pivot 时统一回放历任 `role/master` 轮次并在切换处插入系统分隔提示），或在下一次人类发起 `session/prompt` 的响应流开头以简要 `[Background turns completed: ...]` 摘要块先行同步。
-- **权限弹窗双路竞速**：任意子 Agent 发出 ACP `session/request_permission` 且策略为 `delegate` 时，同时发布到 MQTT `human/permission/<req_id>` 并（在有在途交互连接时）推送至 `aed acp`；任意一端先返回审批结果即完成解锁并清除 Retained 报文。
+- **权限审批**：策略为 `delegate` 时，通过 MQTT `human/permission/<req_id>` 发布通知并向已连接的 ACP 客户端转发。审批通过本地控制面提交，可用 `aed approve <req_id>` 或附加 `--deny`。外部 MQTT 脚本不能代替人审批。
 
 ### 7.3 CLI 命令清单
 ```bash

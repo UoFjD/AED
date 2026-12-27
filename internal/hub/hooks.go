@@ -56,7 +56,7 @@ func (h *spineHook) OnACLCheck(cl *mqtt.Client, topic string, write bool) bool {
 	if topic == "sys" || strings.HasPrefix(topic, "sys/") {
 		return false
 	}
-	allowed := []string{"bus/#", "inbox/#", "human/reply/#", "irq/#"}
+	allowed := []string{"bus/#", "inbox/#", "irq/#"}
 	for _, f := range allowed {
 		if config.TopicMatch(f, topic) {
 			return true

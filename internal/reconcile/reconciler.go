@@ -130,18 +130,22 @@ func (r *Reconciler) SetRecoveryNotice(agentID string, prevTurn int64) {
 	r.recoveryNotice[agentID] = prevTurn
 }
 
-func (r *Reconciler) Start(ctx context.Context) {
+func (r *Reconciler) Start(ctx context.Context) error {
 	r.baseCtx, r.cancel = context.WithCancel(ctx)
 	// P0-3 crash recovery: mark any leftover 'running' turns from a prior crash as interrupted
 	// so affected agents get recovery-notice without blindly re-running partial side effects.
-	if affected, err := r.store.MarkInterruptedRunningTurns(ctx); err == nil {
-		for aid, tid := range affected {
-			r.SetRecoveryNotice(aid, tid)
-		}
+	affected, err := r.store.MarkInterruptedRunningTurns(ctx)
+	if err != nil {
+		r.cancel()
+		return fmt.Errorf("recover interrupted turns: %w", err)
+	}
+	for aid, tid := range affected {
+		r.SetRecoveryNotice(aid, tid)
 	}
 	r.wg.Add(1)
 	go r.loop()
 	r.TriggerReconcile()
+	return nil
 }
 
 func (r *Reconciler) Stop() {
@@ -351,13 +355,15 @@ func (r *Reconciler) reconcileOnce() {
 	}
 
 	// Expire temporary spawned agents
-	for _, ag := range agents {
+	for i, ag := range agents {
 		if ag.State != "stopped" && ag.ExpiresAt != nil && *ag.ExpiresAt <= now {
 			r.mu.Lock()
 			_, running := r.activeTurns[ag.ID]
 			cb := r.onAgentExpired
 			r.mu.Unlock()
 			if !running {
+				agents[i].State = "stopped"
+				_ = r.store.CancelWaitsForAgent(ctx, ag.ID)
 				_ = r.store.UpdateAgentState(ctx, ag.ID, "stopped")
 				if cb != nil {
 					cb(ctx, ag)
@@ -901,7 +907,20 @@ func (r *Reconciler) runCommittedTurn(
 	if gitStart == nil && r.gitSampler != nil {
 		gitStart, _ = r.gitSampler(ctx, ag)
 	}
-	_ = r.store.MarkTurnRunning(ctx, turn.ID, gitStart)
+	if err := r.store.MarkTurnRunning(ctx, turn.ID, gitStart); err != nil {
+		// A pending row is eligible for retry on the next reconciliation.
+		turnCancel()
+		r.mu.Lock()
+		delete(r.activeTurns, ag.ID)
+		if recoveryPrev != 0 {
+			r.recoveryNotice[ag.ID] = recoveryPrev
+		}
+		r.mu.Unlock()
+		if hreq != nil {
+			hreq.done <- humanPromptResp{err: fmt.Errorf("turn %d pending, dispatch deferred: %w", turn.ID, err)}
+		}
+		return
+	}
 
 	r.mu.Lock()
 	at.turnID = turn.ID

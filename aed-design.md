@@ -33,13 +33,15 @@
 
 ### 公理四：控制与重数据分离，证据可跨层穿透（Bounded Control, Penetrable Evidence）
 - 总线报文仅承载控制信令、结构化状态变更与指针（如 Commit SHA、Turn 引用），绝不用广播搬运大体积代码或长日志。
-- 各 Agent 上下文默认隔离（并支持通过 `ACP session/fork` + 独立 `git worktree` 进行投机试错，失败直接丢弃分身以防止不可逆的认知污染）；但所有协议可见的原始轨迹均由内核归档，获授权节点可跨层级只读直查一手证据。
+- 各 Agent 上下文默认隔离（并支持通过 `ACP session/fork` + 独立 `git worktree` 进行投机试错，失败可停止分身并保留 Worktree 供人工检查）；但所有协议可见的原始轨迹均由内核归档，获授权节点可跨层级只读直查一手证据。
 
 ### 公理五：物理不变量由内核兜底（Kernel-Enforced Safety & Bounded Criticality）
 绝不依赖 System Prompt 祈祷模型遵守纪律：
-- **无永久裸锁**：一切互斥资源（代码目录锁、硬件槽位、乃至 `master` 主控身份）统一表达为**带过期时间（TTL）与单调纪元号（Fencing Epoch）的租约（Lease）**；Turn 结束或进程异常时由内核自动回收临时租约，过期纪元的指令由内核直接拒止（`ESTALE`）。
+- **无永久裸锁**：代码目录和硬件槽位的租约按 TTL 或 Turn 到期，使用单调递增的纪元号（Fencing Epoch）。主控身份是显式交接的角色租约；Turn 结束或进程异常时由内核自动回收临时租约，过期纪元的指令由内核直接拒止（`ESTALE`）。
 - **单调权限衰减**：无权限的系统调用直接从该 Agent 的 `MCP tools/list` 中隐身；动态派生子 Agent 时，子权限集与资源配额严格受限于父节点的可委派子集。
 - **有界自激（现实锚定 `TTL`）**：纯 LLM 之间的衍生事件每次唤醒强制扣减报文生命期 `TTL`；**唯有外部客观现实源（测试/编译脚本）或人类输入能注入满血 `TTL`**。`TTL` 归零时自动剥夺唤醒权，从物理上阻断自嗨死循环。
+- **工作成果保全**：停止推理、预算耗尽和启动失败均不得自动删除工作目录。Worktree 用于版本隔离，同一系统用户启动的程序仍共享该用户的访问权限。
+- **先记录再执行**：每个 Wait 只能由所属 Agent 消费一次。只有持久化的 Turn 从 pending 成功转入 running 后才允许外部推理。崩溃时将 running 标为 interrupted，保留人工核查副作用的机会。
 
 ### 公理六：组织阵型出核，工程物理事实入核（Emergent Organization, Concrete Engineering Facts）
 - **组织必须虚**：内核不内置 `Architect`、`Reviewer`、`Verifier`、`Pipeline` 等角色或流程；`Master` 仅是持有 `role/master` 租约的动态路由指针，可随时交接（Pivot）。
@@ -139,7 +141,7 @@ Topic 命名空间按权限划分为五个顶层域，内部 Agent 与外部 MQT
   - 点对点通信通道；发往 `inbox/master` 的报文由交汇处在入站时动态解析并路由给当前有效 Master。
 - **`human/#`（人机协同域）**：
   - `human/request/<req_id>` / `human/permission/<req_id>`（Retained 直至解决）：Agent 主动求助或子进程 ACP 权限审批请求。
-  - `human/reply/<req_id>`：来自桌面 UI、CLI 或外部手机桥接脚本的审批决定与答复。
+  - `human/reply/<req_id>`：由受信任的本地控制面提交审批答复。外部 MQTT 客户端只能接收审批通知。
   - `human/notify/<level>`：面向人类的单向通知广播。
 - **`irq/<severity>/<source>`（高优中断域）**：
   - `irq/critical/#` 为**不可屏蔽中断（NMI）**，可穿透 Agent 的普通免打扰掩码（`mask_non_irq`），用于主干构建崩溃、死锁报警、跳数熔断或人工急停。

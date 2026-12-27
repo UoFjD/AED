@@ -145,16 +145,29 @@ func SampleAnchorWithRunner(ctx context.Context, runner Runner, host, worktreePa
 }
 
 func CreateWorktree(ctx context.Context, repoRoot, agentID string) (string, string, error) {
+	if agentID == "." || filepath.Base(agentID) != agentID || !filepath.IsLocal(agentID) {
+		return "", "", fmt.Errorf("invalid worktree name %q", agentID)
+	}
 	wtRoot := filepath.Join(repoRoot, ".aed", "worktrees")
-	if err := os.MkdirAll(wtRoot, 0o755); err != nil {
-		return "", "", fmt.Errorf("mkdir worktrees: %w", err)
+	for _, dir := range []string{filepath.Dir(wtRoot), wtRoot} {
+		if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
+			return "", "", err
+		}
+		if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+			return "", "", fmt.Errorf("expected a real directory at %q", dir)
+		}
 	}
 	wtPath := filepath.Join(wtRoot, agentID)
 	branch := "aed/" + agentID
 
-	// If worktree already exists, reuse it idempotently.
-	if _, err := os.Stat(filepath.Join(wtPath, ".git")); err == nil {
+	// Only reuse an existing checkout registered to this repo and branch.
+	if _, err := os.Lstat(wtPath); err == nil {
+		if err := verifyWorktree(ctx, repoRoot, wtPath, branch); err != nil {
+			return "", "", err
+		}
 		return wtPath, branch, nil
+	} else if !os.IsNotExist(err) {
+		return "", "", err
 	}
 
 	// Check if branch already exists; if so attach existing branch, otherwise create new branch from HEAD.
@@ -171,11 +184,53 @@ func CreateWorktree(ctx context.Context, repoRoot, agentID string) (string, stri
 	return wtPath, branch, nil
 }
 
+func verifyWorktree(ctx context.Context, repoRoot, path, branch string) error {
+	realRoot, err := filepath.EvalSymlinks(repoRoot)
+	if err != nil {
+		return err
+	}
+	realPath, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
+	if realPath != filepath.Join(realRoot, ".aed", "worktrees", filepath.Base(path)) {
+		return fmt.Errorf("unexpected worktree path %q", realPath)
+	}
+	abs, err := filepath.Abs(realPath)
+	if err != nil {
+		return err
+	}
+	list, err := runGit(ctx, defaultRunner, "local", repoRoot, nil, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return err
+	}
+	for _, record := range strings.Split(list, "\x00\x00") {
+		if strings.HasPrefix(record, "worktree "+abs+"\x00") && strings.Contains(record+"\x00", "\x00branch refs/heads/"+branch+"\x00") {
+			head, err := runGit(ctx, defaultRunner, "local", path, nil, "symbolic-ref", "HEAD")
+			if err == nil && strings.TrimSpace(head) == "refs/heads/"+branch {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("worktree %q does not match registered branch %q", path, branch)
+}
+
+// RemoveWorktree is for explicit cleanup only. Agent shutdown never calls it.
 func RemoveWorktree(ctx context.Context, repoRoot, agentID string) error {
 	wtPath := filepath.Join(repoRoot, ".aed", "worktrees", agentID)
 	if _, err := os.Stat(wtPath); os.IsNotExist(err) {
 		return nil
 	}
-	_, err := runGit(ctx, defaultRunner, "local", repoRoot, nil, "worktree", "remove", "--force", wtPath)
+	if err := verifyWorktree(ctx, repoRoot, wtPath, "aed/"+agentID); err != nil {
+		return err
+	}
+	dirty, err := runGit(ctx, defaultRunner, "local", wtPath, nil, "status", "--porcelain", "--ignored", "--untracked-files=all")
+	if err != nil {
+		return err
+	}
+	if dirty != "" {
+		return fmt.Errorf("refusing to remove dirty worktree %q", wtPath)
+	}
+	_, err = runGit(ctx, defaultRunner, "local", repoRoot, nil, "worktree", "remove", wtPath)
 	return err
 }

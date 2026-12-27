@@ -75,6 +75,7 @@ func TestPermissionBrokerIgnoresMissingAllowAndBlocksAgentSender(t *testing.T) {
 		Sender:      "agent:arch",
 		PayloadJSON: `{"allow":true}`,
 	})
+	_, _ = hb.Ingress(ctx, hub.IngressRequest{Topic: "human/reply/" + reqID, Sender: "ext:script", PayloadJSON: `{"allow":true}`})
 	// 2. Human reply lacking explicit "allow" boolean must be IGNORED (not auto-denied!)
 	_, _ = hb.Ingress(ctx, hub.IngressRequest{
 		Topic:       "human/reply/" + reqID,
@@ -111,5 +112,11 @@ func TestBuildSSHCommandCleansUpRemoteSocketOnExit(t *testing.T) {
 	remoteCmd := args[len(args)-1]
 	if !strings.Contains(remoteCmd, "trap") || !strings.Contains(remoteCmd, "rm -f") || !strings.Contains(remoteCmd, remoteSock) {
 		t.Fatalf("expected remote command to trap and rm -f remoteSock, got: %s", remoteCmd)
+	}
+}
+
+func TestExecuteNeedsWorkingDirectory(t *testing.T) {
+	if harness.EvaluateAutoWorktree(t.TempDir(), harness.PermissionParams{ToolCall: harness.ToolCallInfo{Kind: "execute"}}) {
+		t.Fatal("missing cwd approved")
 	}
 }

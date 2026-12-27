@@ -201,7 +201,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 
 	// 9. Start wake reconciler
-	d.rec.Start(runCtx)
+	if err := d.rec.Start(runCtx); err != nil {
+		_ = d.pool.StopAll(context.Background())
+		return err
+	}
 
 	// 10. Open control-plane run.sock LAST so daemon.IsRunning() becomes true only once all autostart agents are ready
 	_ = os.Remove(d.paths.RunSock)

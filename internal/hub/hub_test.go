@@ -37,12 +37,12 @@ func dialMQTT(t *testing.T, network, addr, clientID, user, pass string) (*testMQ
 		Connect: packets.ConnectParams{
 			ProtocolName:     []byte("MQTT"),
 			Clean:            true,
-			Keepalive:       30,
+			Keepalive:        30,
 			ClientIdentifier: clientID,
-			Username:        []byte(user),
-			UsernameFlag:    user != "",
-			Password:        []byte(pass),
-			PasswordFlag:    pass != "",
+			Username:         []byte(user),
+			UsernameFlag:     user != "",
+			Password:         []byte(pass),
+			PasswordFlag:     pass != "",
 		},
 	}
 	var buf bytes.Buffer
@@ -197,6 +197,7 @@ func TestHubUnixSocketExternalPublishSinglePersistAndACL(t *testing.T) {
 
 	// External publish to sys/# must be denied by ACL and NOT persisted.
 	pubClient.publish(t, "sys/instance/master", []byte(`{"hack":true}`))
+	pubClient.publish(t, "human/reply/perm_test", []byte(`{"allow":true}`))
 	// External publish to bus/build/done must be persisted ONCE with full TTL=8 and raw JSON preserved.
 	raw := []byte(`{"case":"ld_fwd_03","ok":true}`)
 	pubClient.publish(t, "bus/build/done", raw)
@@ -291,7 +292,7 @@ func TestHubInboxMasterRoutingAndFencingEpoch(t *testing.T) {
 	}
 
 	// Fencing epoch check: acquire lease (epoch=1), stale epoch=99 must fail with [ESTALE]
-	lease, granted, err := st.AcquireLease(ctx, "lock/rtl/lsu", "lsu", "ttl", nil, 60, 0)
+	lease, granted, err := st.AcquireLease(ctx, "lock/rtl/lsu", "lsu", "ttl", nil, 60, time.Now().UnixMilli())
 	if err != nil || !granted {
 		t.Fatalf("AcquireLease: %v %v", granted, err)
 	}

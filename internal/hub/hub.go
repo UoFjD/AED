@@ -211,20 +211,6 @@ func (h *Hub) ingressInternal(ctx context.Context, req IngressRequest, skipOrigi
 		return nil, fmt.Errorf("[EINVAL] topic is required")
 	}
 
-	// Fencing epoch check when requested
-	if req.FenceResource != "" || req.FenceEpoch != nil {
-		if req.FenceResource == "" || req.FenceEpoch == nil {
-			return nil, fmt.Errorf("[EINVAL] fence_resource and fence_epoch must both be provided")
-		}
-		lease, err := h.store.GetLease(ctx, req.FenceResource)
-		if err != nil {
-			return nil, fmt.Errorf("[ESTALE] lease %q not found", req.FenceResource)
-		}
-		if lease.Holder != req.CallerAgentID || lease.Epoch != *req.FenceEpoch {
-			return nil, fmt.Errorf("[ESTALE] fence mismatch on %q: holder=%q epoch=%d", req.FenceResource, lease.Holder, lease.Epoch)
-		}
-	}
-
 	// Grounding TTL calculation
 	ttl := 0
 	if req.GroundingTTL != nil {
@@ -256,7 +242,7 @@ func (h *Hub) ingressInternal(ctx context.Context, req IngressRequest, skipOrigi
 		payloadJSON = "{}"
 	}
 
-	ev, err := h.store.InsertEvent(ctx, store.Event{
+	ev, err := h.store.InsertFencedEvent(ctx, store.Event{
 		Topic:           req.Topic,
 		EffectiveTarget: effectiveTarget,
 		Sender:          req.Sender,
@@ -267,7 +253,7 @@ func (h *Hub) ingressInternal(ctx context.Context, req IngressRequest, skipOrigi
 		ReplyTo:         req.ReplyTo,
 		GitAnchor:       req.GitAnchor,
 		PayloadJSON:     payloadJSON,
-	})
+	}, req.FenceResource, req.CallerAgentID)
 	if err != nil {
 		return nil, fmt.Errorf("persist event: %w", err)
 	}

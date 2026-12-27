@@ -261,3 +261,35 @@ func TestStoreConcurrentWritersAndReaders(t *testing.T) {
 		t.Fatalf("got %d events, want 100", len(all))
 	}
 }
+
+func TestRecoverLeaseAfterCrashBetweenEndAndRelease(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	if err := s.UpsertAgent(ctx, store.Agent{ID: "arch", State: "idle", Host: "local", Preset: "mock"}); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := s.StartTurn(ctx, "arch", nil, 8, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := s.AcquireLease(ctx, "slot", "arch", "turn", &turn.ID, 0, time.Now().UnixMilli()); err != nil || !ok {
+		t.Fatal(err)
+	}
+	if _, err := s.ForceSetMaster(ctx, "arch"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EndTurn(ctx, turn.ID, nil, 0, 0, 0, "end_turn"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.MarkInterruptedRunningTurns(ctx); err != nil {
+		t.Fatal(err)
+	}
+	l, err := s.GetLease(ctx, "slot")
+	if err != nil || l.Holder != "" {
+		t.Errorf("completed turn still owns slot: %+v %v", l, err)
+	}
+	m, err := s.GetLease(ctx, "role/master")
+	if err != nil || m.Holder != "arch" {
+		t.Errorf("lost master: %+v %v", m, err)
+	}
+}

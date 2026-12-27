@@ -132,3 +132,37 @@ func TestRemoteSSHGitRunnerBuildsSSHInvocation(t *testing.T) {
 		t.Fatalf("dirty = %v, want [rtl/new.sv]", dirty)
 	}
 }
+func TestProtectUntrackedWorktree(t *testing.T) {
+	c := context.Background()
+	r := initTempGitRepo(t)
+	p, _, e := gitutil.CreateWorktree(c, r, "demo")
+	if e != nil {
+		t.Fatal(e)
+	}
+	f := filepath.Join(p, "draft")
+	if e = os.WriteFile(f, []byte("draft"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	if e = gitutil.RemoveWorktree(c, r, "demo"); e == nil {
+		t.Fatal("removed dirty worktree")
+	}
+	if _, e = os.Stat(f); e != nil {
+		t.Fatal(e)
+	}
+	if err := exec.Command("git", "-C", p, "switch", "-c", "other").Run(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, e = gitutil.CreateWorktree(c, r, "demo"); e == nil {
+		t.Fatal("reused wrong branch")
+	}
+}
+
+func TestRefuseRedirectedWorktreeRoot(t *testing.T) {
+	repo := initTempGitRepo(t)
+	if err := os.Symlink(t.TempDir(), filepath.Join(repo, ".aed")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := gitutil.CreateWorktree(context.Background(), repo, "worker"); err == nil {
+		t.Error("created worktree through redirected root")
+	}
+}

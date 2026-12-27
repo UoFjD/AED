@@ -63,6 +63,7 @@ func startACPClient(
 	ctx context.Context,
 	agentID, workDir, command string,
 	args []string,
+	stderr io.Writer,
 	onServerReq func(ctx context.Context, method string, params json.RawMessage) (any, *rpcErrObj),
 ) (*acpClient, error) {
 	cmd := exec.Command(command, args...)
@@ -78,10 +79,8 @@ func startACPClient(
 	if err != nil {
 		return nil, fmt.Errorf("stdout pipe: %w", err)
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, fmt.Errorf("stderr pipe: %w", err)
-	}
+	cmd.Stderr = stderr
+	cmd.WaitDelay = 500 * time.Millisecond
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start %s: %w", command, err)
 	}
@@ -96,8 +95,6 @@ func startACPClient(
 		done:        make(chan error, 1),
 	}
 
-	// Drain stderr so child never stalls on full pipe
-	go func() { _, _ = io.Copy(io.Discard, stderr) }()
 	go c.readLoop()
 	return c, nil
 }

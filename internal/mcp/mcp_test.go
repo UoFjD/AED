@@ -16,7 +16,10 @@ import (
 )
 
 type fakeTurnCtx struct {
-	turns      map[string]struct{ id, startSeq int64; ttl int }
+	turns map[string]struct {
+		id, startSeq int64
+		ttl          int
+	}
 	reconciles int
 }
 
@@ -140,7 +143,10 @@ func setupMCP(t *testing.T) (*mcp.Server, *store.Store, *hub.Hub, *fakeTurnCtx, 
 	t.Cleanup(func() { _ = hb.Close() })
 
 	tc := &fakeTurnCtx{
-		turns: map[string]struct{ id, startSeq int64; ttl int }{
+		turns: map[string]struct {
+			id, startSeq int64
+			ttl          int
+		}{
 			"arch":   {id: 1, startSeq: 10, ttl: 8},
 			"worker": {id: 2, startSeq: 15, ttl: 6},
 		},
@@ -264,6 +270,21 @@ func TestObligationDirtyWorktreeGuardAndCleanResolve(t *testing.T) {
 		t.Fatalf("claim failed: %v", err)
 	}
 
+	t.Run("missing anchor", func(t *testing.T) {
+		bin := t.TempDir()
+		git, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\ncase \"$*\" in *rev-parse*) exit 1;; esac\nexec \"$REAL_GIT\" \"$@\"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("REAL_GIT", git)
+		t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+		if _, err := callJSON(t, srv, "worker", "aed_obligation", map[string]any{"action": "resolve", "id": oblID, "result": map[string]any{"fixed": true}}); err == nil {
+			t.Fatal("resolved without anchor")
+		}
+	})
 	// Create untracked file -> resolve MUST fail with [EDIRTY_WORKTREE]
 	if err := os.WriteFile(filepath.Join(ws, "dirty.sv"), []byte("module d; endmodule\n"), 0o644); err != nil {
 		t.Fatal(err)

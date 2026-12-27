@@ -1,7 +1,8 @@
 // Command mockacp is a deterministic stdio ACP agent for testing AED without an LLM.
 // Flags:
-//   -acp-mcp          advertise mcpCapabilities.acp=true (otherwise uses stdio mcpServers)
-//   -scenario=<name>  scripted behavior: echo | worker_obl | master_inspect | perm_test | crash_once
+//
+//	-acp-mcp          advertise mcpCapabilities.acp=true (otherwise uses stdio mcpServers)
+//	-scenario=<name>  scripted behavior: echo | worker_obl | master_inspect | perm_test | crash_once
 package main
 
 import (
@@ -30,24 +31,24 @@ type rpcMsg struct {
 }
 
 var (
-	flagACPMCP   = flag.Bool("acp-mcp", false, "advertise mcpCapabilities.acp=true")
-	flagScenario = flag.String("scenario", "echo", "behavior scenario")
+	flagACPMCP    = flag.Bool("acp-mcp", false, "advertise mcpCapabilities.acp=true")
+	flagScenario  = flag.String("scenario", "echo", "behavior scenario")
 	flagCrashFile = flag.String("crash-marker", "", "if non-empty and missing, create it and exit(1) on first prompt")
 )
 
 type mockAgent struct {
-	outMu      sync.Mutex
-	out        io.Writer
-	nextID     atomic.Int64
-	pendingMu  sync.Mutex
-	pending    map[string]chan rpcMsg
-	cwd        string
-	sessionID  string
+	outMu       sync.Mutex
+	out         io.Writer
+	nextID      atomic.Int64
+	pendingMu   sync.Mutex
+	pending     map[string]chan rpcMsg
+	cwd         string
+	sessionID   string
 	mcpServerID string
-	mcpCmd     *exec.Cmd
-	mcpStdin   io.WriteCloser
-	mcpScanner *bufio.Scanner
-	mcpMu      sync.Mutex
+	mcpCmd      *exec.Cmd
+	mcpStdin    io.WriteCloser
+	mcpScanner  *bufio.Scanner
+	mcpMu       sync.Mutex
 }
 
 func (m *mockAgent) send(v any) {
@@ -426,6 +427,10 @@ func main() {
 				res, _ := json.Marshal(map[string]any{"sessionId": m.sessionID})
 				m.send(rpcMsg{JSONRPC: "2.0", ID: req.ID, Result: res})
 
+			case "session/set_model", "session/set_config_option":
+				fmt.Fprintln(os.Stderr, "API_KEY=hidden-value")
+				fmt.Fprintln(os.Stderr, "unsupported selection")
+				m.send(rpcMsg{JSONRPC: "2.0", ID: req.ID, Error: map[string]any{"code": -32601, "message": "not supported"}})
 			case "session/load", "session/resume":
 				// Simulate unsupported load to exercise fallback to session/new + <recovery-notice>
 				m.send(rpcMsg{JSONRPC: "2.0", ID: req.ID, Error: map[string]any{"code": -32601, "message": "not supported"}})

@@ -248,6 +248,15 @@ func cmdStatus(args []string) error {
 	}
 	_ = tw.Flush()
 
+	for _, ag := range st.Agents {
+		a := st.Adapters[ag.ID]
+		if a.RequestedModel != "" {
+			fmt.Printf("%s model requested=%q selection=%s\n", ag.ID, a.RequestedModel, a.Selection)
+		}
+		if a.Stderr != "" {
+			fmt.Printf("%s adapter stderr: %q\n", ag.ID, a.Stderr)
+		}
+	}
 	if len(st.Leases) > 0 {
 		fmt.Println("\nActive Leases:")
 		for _, l := range st.Leases {

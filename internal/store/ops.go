@@ -262,6 +262,14 @@ func (s *Store) AdjustAgentTurns(ctx context.Context, id string, deltaUsed, delt
 // --- Events ---
 
 func (s *Store) InsertEvent(ctx context.Context, e Event) (*Event, error) {
+	return s.InsertFencedEvent(ctx, e, "", "")
+}
+
+// InsertFencedEvent validates the lease in the same SQLite statement as the append.
+func (s *Store) InsertFencedEvent(ctx context.Context, e Event, resource, caller string) (*Event, error) {
+	if (resource != "") != (e.FenceEpoch != nil) || (resource != "" && caller == "") {
+		return nil, fmt.Errorf("[EINVAL] incomplete fence")
+	}
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 	if e.CreatedAt == 0 {
@@ -274,13 +282,23 @@ func (s *Store) InsertEvent(ctx context.Context, e Event) (*Event, error) {
 		INSERT INTO events(
 			topic, effective_target, sender, causation_turn_id, causation_seq,
 			grounding_ttl, fence_epoch, reply_to, git_anchor_json, payload_json, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		WHERE ? IS NULL OR EXISTS (
+			SELECT 1 FROM leases WHERE resource=? AND holder=? AND epoch=?
+			AND (expires_at IS NULL OR expires_at > unixepoch('subsec')*1000)
+		)`,
 		e.Topic, nullStr(e.EffectiveTarget), e.Sender, nullInt64(e.CausationTurnID),
 		nullInt64(e.CausationSeq), e.GroundingTTL, nullInt64(e.FenceEpoch),
 		nullStr(e.ReplyTo), marshalAnchor(e.GitAnchor), e.PayloadJSON, e.CreatedAt,
+		nullInt64(e.FenceEpoch), resource, caller, nullInt64(e.FenceEpoch),
 	)
 	if err != nil {
 		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if n != 1 {
+		return nil, fmt.Errorf("[ESTALE] invalid or expired fence for %q", resource)
 	}
 	seq, err := res.LastInsertId()
 	if err != nil {
@@ -1193,10 +1211,14 @@ func (s *Store) CommitWakeTurn(ctx context.Context, p WakeCommitParams) (*Turn, 
 			b, _ := json.Marshal(p.TriggerSeqs)
 			trigBy = string(b)
 		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE waits SET status = 'triggered', triggered_by_json = ? WHERE id = ? AND status = 'armed'`,
-			trigBy, p.WaitID); err != nil {
+		res, err := tx.ExecContext(ctx, `UPDATE waits SET status='triggered', triggered_by_json=? WHERE id=? AND agent_id=? AND status='armed'`, trigBy, p.WaitID, p.AgentID)
+		if err != nil {
 			return nil, err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return nil, err
+		} else if n != 1 {
+			return nil, fmt.Errorf("[ESTALE] wait %q not armed for %q", p.WaitID, p.AgentID)
 		}
 	}
 	if len(p.TriggerSeqs) > 0 {
@@ -1255,9 +1277,16 @@ func (s *Store) CommitWakeTurn(ctx context.Context, p WakeCommitParams) (*Turn, 
 func (s *Store) MarkTurnRunning(ctx context.Context, turnID int64, gitStart *GitAnchor) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	_, err := s.wdb.ExecContext(ctx,
-		`UPDATE turns SET status = 'running', git_start_json = COALESCE(?, git_start_json) WHERE id = ?`,
+	res, err := s.wdb.ExecContext(ctx,
+		`UPDATE turns SET status = 'running', git_start_json = COALESCE(?, git_start_json) WHERE id = ? AND status='pending'`,
 		marshalAnchor(gitStart), turnID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n != 1 {
+		return fmt.Errorf("[ESTALE] turn %d is not pending", turnID)
+	}
 	return err
 }
 
@@ -1311,6 +1340,19 @@ func (s *Store) MarkInterruptedRunningTurns(ctx context.Context) (map[string]int
 		affected[aid] = id
 	}
 	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// A crash can also land between EndTurn and ReleaseTurnLeases.
+	// Never release an unrelated binding, a TTL lease, or the manual Master.
+	if _, err := tx.ExecContext(ctx, `
+   UPDATE leases SET holder=NULL, bound_turn_id=NULL, expires_at=NULL
+   WHERE scope='turn' AND EXISTS (
+       SELECT 1 FROM turns WHERE id=leases.bound_turn_id AND agent_id=leases.holder
+       AND status IN ('running','completed','interrupted')
+   )`); err != nil {
+		return nil, err
+	}
 	if len(affected) > 0 {
 		now := nowMS()
 		if _, err := tx.ExecContext(ctx,

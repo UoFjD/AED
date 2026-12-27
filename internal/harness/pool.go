@@ -45,6 +45,7 @@ type Pool struct {
 	stopped         bool
 	watchWG         sync.WaitGroup
 	procs           map[string]*agentProc
+	diagnostics     map[string]*adapterDiagnostics
 	tokens          map[string]string
 	expiredDone     map[string]bool
 	recoveryBackoff time.Duration
@@ -63,18 +64,19 @@ func NewPool(cfg *config.Config, st *store.Store, hb *hub.Hub, paths config.Path
 		aedBinPath:      aedBinPath,
 		permBroker:      NewPermissionBroker(hb),
 		procs:           make(map[string]*agentProc),
+		diagnostics:     make(map[string]*adapterDiagnostics),
 		tokens:          make(map[string]string),
 		expiredDone:     make(map[string]bool),
 		recoveryBackoff: 1 * time.Second,
 	}
 }
 
-func (p *Pool) SetMCPServer(srv *mcp.Server)                { p.mu.Lock(); p.mcpSrv = srv; p.mu.Unlock() }
-func (p *Pool) SetRecoveryBackoff(d time.Duration)          { p.mu.Lock(); p.recoveryBackoff = d; p.mu.Unlock() }
-func (p *Pool) SetOnRecovery(fn func(string, int64))        { p.mu.Lock(); p.onRecovery = fn; p.mu.Unlock() }
-func (p *Pool) SetOnReconcile(fn func())                    { p.mu.Lock(); p.onReconcile = fn; p.mu.Unlock() }
+func (p *Pool) SetMCPServer(srv *mcp.Server)                      { p.mu.Lock(); p.mcpSrv = srv; p.mu.Unlock() }
+func (p *Pool) SetRecoveryBackoff(d time.Duration)                { p.mu.Lock(); p.recoveryBackoff = d; p.mu.Unlock() }
+func (p *Pool) SetOnRecovery(fn func(string, int64))              { p.mu.Lock(); p.onRecovery = fn; p.mu.Unlock() }
+func (p *Pool) SetOnReconcile(fn func())                          { p.mu.Lock(); p.onReconcile = fn; p.mu.Unlock() }
 func (p *Pool) SetPermissionForwarder(fn func(PermissionRequest)) { p.permBroker.SetForwarder(fn) }
-func (p *Pool) PermissionBroker() *PermissionBroker         { return p.permBroker }
+func (p *Pool) PermissionBroker() *PermissionBroker               { return p.permBroker }
 
 func (p *Pool) ApprovePermission(ctx context.Context, reqID string, allow bool, reason string) error {
 	return p.permBroker.Resolve(reqID, allow, reason)
@@ -262,7 +264,14 @@ func (p *Pool) bootProcess(
 		return nil, &rpcErrObj{Code: -32601, Message: "unsupported client method: " + method}
 	}
 
-	cl, err := startACPClient(ctx, agentID, cmdDir, cmdName, cmdArgs, reqHandler)
+	diag := &adapterDiagnostics{model: ac.Model}
+	if ac.Model != "" {
+		diag.selection = "unconfirmed"
+	}
+	p.mu.Lock()
+	p.diagnostics[agentID] = diag
+	p.mu.Unlock()
+	cl, err := startACPClient(ctx, agentID, cmdDir, cmdName, cmdArgs, diag, reqHandler)
 	if err != nil {
 		return false, err
 	}
@@ -313,7 +322,9 @@ func (p *Pool) bootProcess(
 			"cwd":        wtPath,
 			"mcpServers": mcpServers,
 		}); err == nil {
-			var s struct{ SessionID string `json:"sessionId"` }
+			var s struct {
+				SessionID string `json:"sessionId"`
+			}
 			_ = json.Unmarshal(res, &s)
 			if s.SessionID != "" {
 				sessID = s.SessionID
@@ -329,7 +340,9 @@ func (p *Pool) bootProcess(
 			"cwd":        wtPath,
 			"mcpServers": mcpServers,
 		}); err == nil {
-			var s struct{ SessionID string `json:"sessionId"` }
+			var s struct {
+				SessionID string `json:"sessionId"`
+			}
 			_ = json.Unmarshal(res, &s)
 			if s.SessionID != "" {
 				sessID = s.SessionID
@@ -341,7 +354,9 @@ func (p *Pool) bootProcess(
 			"cwd":        wtPath,
 			"mcpServers": mcpServers,
 		}); err == nil {
-			var s struct{ SessionID string `json:"sessionId"` }
+			var s struct {
+				SessionID string `json:"sessionId"`
+			}
 			_ = json.Unmarshal(res, &s)
 			if s.SessionID != "" {
 				sessID = s.SessionID
@@ -362,7 +377,9 @@ func (p *Pool) bootProcess(
 			cl.close()
 			return false, fmt.Errorf("acp session/new %s: %w", agentID, err)
 		}
-		var s struct{ SessionID string `json:"sessionId"` }
+		var s struct {
+			SessionID string `json:"sessionId"`
+		}
 		_ = json.Unmarshal(res, &s)
 		sessID = s.SessionID
 		if hadPriorTurns {
@@ -372,18 +389,22 @@ func (p *Pool) bootProcess(
 
 	// Optional explicit model selection via ACP session/set_model or session/set_config_option (best-effort)
 	if ac.Model != "" && sessID != "" {
-		if _, err := cl.call(initCtx, "session/set_model", map[string]any{
+		if _, err = cl.call(initCtx, "session/set_model", map[string]any{
 			"sessionId": sessID,
 			"modelId":   ac.Model,
 		}); err != nil {
-			_, _ = cl.call(initCtx, "session/set_config_option", map[string]any{
+			_, err = cl.call(initCtx, "session/set_config_option", map[string]any{
 				"sessionId": sessID,
 				"configId":  "model",
 				"value":     ac.Model,
 			})
 		}
+		if err == nil {
+			diag.mu.Lock()
+			diag.selection = "accepted"
+			diag.mu.Unlock()
+		}
 	}
-
 	proc := &agentProc{
 		agentID:      agentID,
 		client:       cl,
@@ -692,6 +713,12 @@ func (p *Pool) Spawn(ctx context.Context, parentID string, req mcp.SpawnRequest)
 		return nil, fmt.Errorf("[EINVAL] agent %q already exists", req.Name)
 	}
 
+	p.mu.RLock()
+	parentProc := p.procs[parentID]
+	p.mu.RUnlock()
+	if parentProc == nil || parentProc.stopping.Load() {
+		return nil, fmt.Errorf("cannot inherit permission mode from inactive parent %q", parentID)
+	}
 	presetName := req.Mode
 	forkFromSession := ""
 	if req.Mode == "fork_self" {
@@ -735,7 +762,7 @@ func (p *Pool) Spawn(ctx context.Context, parentID string, req mcp.SpawnRequest)
 		ID:             req.Name,
 		Preset:         presetName,
 		Worktree:       req.Worktree,
-		PermissionMode: "auto_worktree",
+		PermissionMode: parentProc.permMode,
 		MaxTurns:       req.MaxTurns,
 		Host:           "local",
 		Capabilities:   req.Capabilities,
@@ -761,9 +788,7 @@ func (p *Pool) Spawn(ctx context.Context, parentID string, req mcp.SpawnRequest)
 	forkedOK, err := p.bootProcess(ctx, req.Name, childAC, preset, wtPath, "", forkFromSession, 0, false)
 	if err != nil {
 		_ = p.store.UpdateAgentState(ctx, req.Name, "stopped")
-		if req.Worktree == "isolated" {
-			_ = gitutil.RemoveWorktree(ctx, p.cfg.Instance.WorkspaceAbs, req.Name)
-		}
+		// Preserve the checkout even if startup failed or the turn budget expired.
 		return nil, err
 	}
 	return &mcp.SpawnResult{
@@ -790,9 +815,7 @@ func (p *Pool) HandleAgentExpired(ctx context.Context, ag store.Agent) {
 	if ok {
 		proc.client.close()
 	}
-	if ag.WorktreeMode == "isolated" && ag.Host == "local" {
-		_ = gitutil.RemoveWorktree(ctx, p.cfg.Instance.WorkspaceAbs, ag.ID)
-	}
+	// Preserve the checkout even if startup failed or the turn budget expired.
 	// Refund unused turns back to parent (PRD §5.8)
 	if ag.ParentID != "" {
 		rem := ag.MaxTurns - ag.TurnsUsed

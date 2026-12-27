@@ -400,7 +400,13 @@ func (s *Server) toolObligation(ctx context.Context, ag *store.Agent, raw json.R
 				return nil, fmt.Errorf("[EDIRTY_WORKTREE] uncommitted or untracked files in %s (%s); git add & commit first",
 					ag.WorktreePath, strings.Join(dirty, ", "))
 			}
-			resolvedGit, _ = gitutil.SampleAnchor(ctx, ag.Host, ag.WorktreePath, sshArgs)
+			resolvedGit, err = gitutil.SampleAnchor(ctx, ag.Host, ag.WorktreePath, sshArgs)
+			if err != nil {
+				return nil, fmt.Errorf("[EGIT_ANCHOR] cannot sample anchor: %w", err)
+			}
+			if resolvedGit.HeadSHA == "" || resolvedGit.DirtyCount != 0 {
+				return nil, fmt.Errorf("[EDIRTY_WORKTREE] clean Git anchor required")
+			}
 		}
 		newStatus = "resolved"
 	case "block":
@@ -505,6 +511,9 @@ func (s *Server) toolLease(ctx context.Context, ag *store.Agent, raw json.RawMes
 				scope = "turn"
 				ttlSec = 0
 				tid, _, _ := s.currentTurnTTLAndID(ag.ID)
+				if tid == nil || *tid <= 0 {
+					return nil, fmt.Errorf("[EINVAL] turn lease requires an active turn")
+				}
 				boundTurn = tid
 			} else if err := json.Unmarshal(in.Scope, &numScope); err == nil && numScope > 0 {
 				scope = "ttl"

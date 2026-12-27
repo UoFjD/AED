@@ -124,16 +124,18 @@ func EvaluateAutoWorktree(worktreePath string, params PermissionParams) bool {
 	case "read", "search", "fetch", "think":
 		return true
 	case "execute":
+		knownDir := false
 		if params.ToolCall.RawInput != nil {
 			for _, k := range []string{"cwd", "workdir", "directory"} {
 				if v, ok := params.ToolCall.RawInput[k].(string); ok && v != "" {
+					knownDir = true
 					if !isPathWithin(worktreePath, v) {
 						return false
 					}
 				}
 			}
 		}
-		return true
+		return knownDir
 	default:
 		var paths []string
 		for _, loc := range params.ToolCall.Locations {
@@ -191,12 +193,12 @@ func NewPermissionBroker(hb *hub.Hub) *PermissionBroker {
 		pending:  make(map[string]chan PermissionDecision),
 		requests: make(map[string]PermissionRequest),
 	}
-	// Listen for MQTT human/reply/<req_id> decisions from human:* or ext:* senders only.
+	// Only the authenticated local control plane can originate human decisions.
 	hb.OnIngressEvent(func(ev hubEvent) {
 		if !strings.HasPrefix(ev.Topic, "human/reply/") {
 			return
 		}
-		if strings.HasPrefix(ev.Sender, "agent:") {
+		if !strings.HasPrefix(ev.Sender, "human:") {
 			return
 		}
 		reqID := strings.TrimPrefix(ev.Topic, "human/reply/")
