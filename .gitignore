@@ -1,0 +1,5 @@
+.aed/
+/aed
+/bin/
+*.test
+*.out
