@@ -1,0 +1,351 @@
+package daemon
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"sync"
+
+	"github.com/aed-runtime/aed/internal/harness"
+	"github.com/aed-runtime/aed/internal/hub"
+	"github.com/aed-runtime/aed/internal/store"
+)
+
+type rpcReq struct {
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params,omitempty"`
+}
+
+type rpcResp struct {
+	OK     bool   `json:"ok"`
+	Result any    `json:"result,omitempty"`
+	Error  string `json:"error,omitempty"`
+}
+
+type StatusResult struct {
+	Instance           string                      `json:"instance"`
+	Flatlined          bool                        `json:"flatlined"`
+	Master             *store.Lease                `json:"master"`
+	Agents             []store.Agent               `json:"agents"`
+	Leases             []store.Lease               `json:"leases"`
+	OpenObligations    []store.Obligation          `json:"open_obligations"`
+	PendingPermissions []harness.PermissionRequest `json:"pending_permissions"`
+	LatestSeq          int64                       `json:"latest_seq"`
+}
+
+type HistoryTurn struct {
+	Turn      store.Turn             `json:"turn"`
+	Items     []store.TranscriptItem `json:"items"`
+	PivotFrom string                 `json:"pivot_from,omitempty"`
+}
+
+func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
+	defer conn.Close()
+	sc := bufio.NewScanner(conn)
+	sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	var writeMu sync.Mutex
+	writeLine := func(v any) error {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_, err = conn.Write(append(b, '\n'))
+		return err
+	}
+
+	for sc.Scan() {
+		var req rpcReq
+		if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
+			_ = writeLine(rpcResp{OK: false, Error: "invalid json: " + err.Error()})
+			continue
+		}
+
+		switch req.Method {
+		case "status":
+			res, err := d.rpcStatus(ctx)
+			if err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+			} else {
+				_ = writeLine(rpcResp{OK: true, Result: res})
+			}
+
+		case "down":
+			_ = writeLine(rpcResp{OK: true, Result: map[string]bool{"stopping": true}})
+			d.mu.Lock()
+			sf := d.shutdownFunc
+			d.mu.Unlock()
+			if sf != nil {
+				sf()
+			}
+			return
+
+		case "pub":
+			var p struct {
+				Topic       string `json:"topic"`
+				PayloadJSON string `json:"payload_json"`
+			}
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+				continue
+			}
+			res, err := d.hub.Ingress(ctx, hub.IngressRequest{
+				Topic:       p.Topic,
+				Sender:      "human:cli",
+				PayloadJSON: p.PayloadJSON,
+			})
+			if err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+			} else {
+				_ = writeLine(rpcResp{OK: true, Result: map[string]any{"seq": res.Event.Seq, "ttl": res.Event.GroundingTTL}})
+			}
+
+		case "sub":
+			var p struct {
+				Filter string `json:"filter"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			if p.Filter == "" {
+				p.Filter = "#"
+			}
+			ch, cancel := d.hub.SubscribeEvents(p.Filter)
+			defer cancel()
+			_ = writeLine(rpcResp{OK: true, Result: map[string]string{"subscribed": p.Filter}})
+			for {
+				select {
+				case ev, ok := <-ch:
+					if !ok {
+						return
+					}
+					if err := writeLine(ev); err != nil {
+						return
+					}
+				case <-ctx.Done():
+					return
+				}
+			}
+
+		case "master.get":
+			l, err := d.store.GetLease(ctx, "role/master")
+			if err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+			} else {
+				_ = writeLine(rpcResp{OK: true, Result: l})
+			}
+
+		case "master.set":
+			var p struct {
+				AgentID string `json:"agent_id"`
+			}
+			if err := json.Unmarshal(req.Params, &p); err != nil || p.AgentID == "" {
+				_ = writeLine(rpcResp{OK: false, Error: "agent_id required"})
+				continue
+			}
+			if _, err := d.store.GetAgent(ctx, p.AgentID); err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: fmt.Sprintf("agent %q not found", p.AgentID)})
+				continue
+			}
+			prevHolder := ""
+			if prev, err := d.store.GetLease(ctx, "role/master"); err == nil {
+				prevHolder = prev.Holder
+			}
+			l, err := d.store.ForceSetMaster(ctx, p.AgentID)
+			if err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+				continue
+			}
+			d.recordMasterPivot(ctx, prevHolder, l.Holder, l.Epoch)
+			if snap, err := json.Marshal(map[string]any{"holder": l.Holder, "epoch": l.Epoch}); err == nil {
+				_ = d.hub.PublishRetained("sys/instance/master", snap)
+			}
+			_ = writeLine(rpcResp{OK: true, Result: l})
+
+		case "approve":
+			var p struct {
+				ReqID  string `json:"req_id"`
+				Allow  bool   `json:"allow"`
+				Reason string `json:"reason"`
+			}
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+				continue
+			}
+			if err := d.pool.ApprovePermission(ctx, p.ReqID, p.Allow, p.Reason); err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+			} else {
+				_ = writeLine(rpcResp{OK: true, Result: map[string]any{"req_id": p.ReqID, "allow": p.Allow}})
+			}
+
+		case "shock":
+			var p struct {
+				AgentID string `json:"agent_id"`
+				Message string `json:"message"`
+			}
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+				continue
+			}
+			if err := d.rec.Shock(ctx, p.AgentID, p.Message); err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+			} else {
+				_ = writeLine(rpcResp{OK: true, Result: map[string]string{"shocked": p.AgentID}})
+			}
+
+		case "flatline":
+			if err := d.rec.Flatline(ctx); err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+			} else {
+				_ = writeLine(rpcResp{OK: true, Result: map[string]bool{"flatlined": true}})
+			}
+
+		case "resume":
+			if err := d.rec.Resume(ctx); err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+			} else {
+				_ = writeLine(rpcResp{OK: true, Result: map[string]bool{"flatlined": false}})
+			}
+
+		case "mcp.rpc":
+			var p struct {
+				AgentID string          `json:"agent_id"`
+				Token   string          `json:"token"`
+				Raw     json.RawMessage `json:"raw"`
+			}
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+				continue
+			}
+			if !d.pool.ValidateAgentToken(p.AgentID, p.Token) {
+				_ = writeLine(rpcResp{OK: false, Error: "unauthorized mcp token"})
+				continue
+			}
+			respBytes, err := d.mcpSrv.HandleJSONRPC(ctx, p.AgentID, p.Raw)
+			if err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+			} else {
+				_ = writeLine(rpcResp{OK: true, Result: json.RawMessage(respBytes)})
+			}
+
+		case "acp.history":
+			var p struct {
+				SinceTurnID int64 `json:"since_turn_id"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			hist, err := d.buildMasterHistory(ctx, p.SinceTurnID)
+			if err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+			} else {
+				_ = writeLine(rpcResp{OK: true, Result: hist})
+			}
+
+		case "acp.prompt":
+			var p struct {
+				Text string `json:"text"`
+			}
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+				continue
+			}
+			out, err := d.rec.QueueHumanPrompt(ctx, p.Text, func(upd any) {
+				_ = writeLine(map[string]any{"type": "update", "data": upd})
+			})
+			if err != nil {
+				_ = writeLine(map[string]any{"type": "error", "error": err.Error()})
+			} else {
+				_ = writeLine(map[string]any{"type": "done", "output": out})
+			}
+
+		case "acp.cancel":
+			if err := d.rec.CancelMasterTurn(ctx); err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+			} else {
+				_ = writeLine(rpcResp{OK: true, Result: map[string]bool{"cancelled": true}})
+			}
+
+		case "acp.permissions":
+			wid, ch := d.addPermWatcher()
+			defer d.removePermWatcher(wid)
+			_ = writeLine(rpcResp{OK: true, Result: map[string]bool{"watching": true}})
+			for _, pending := range d.pool.PermissionBroker().ListPending() {
+				_ = writeLine(pending)
+			}
+			for {
+				select {
+				case pr, ok := <-ch:
+					if !ok {
+						return
+					}
+					if err := writeLine(pr); err != nil {
+						return
+					}
+				case <-ctx.Done():
+					return
+				}
+			}
+
+		default:
+			_ = writeLine(rpcResp{OK: false, Error: "unknown method: " + req.Method})
+		}
+	}
+}
+
+func (d *Daemon) rpcStatus(ctx context.Context) (*StatusResult, error) {
+	master, _ := d.store.GetLease(ctx, "role/master")
+	agents, err := d.store.ListAgents(ctx)
+	if err != nil {
+		return nil, err
+	}
+	leases, _ := d.store.ListActiveLeases(ctx, "")
+	openO, _ := d.store.ListObligations(ctx, "open", "")
+	claimedO, _ := d.store.ListObligations(ctx, "claimed", "")
+	latestSeq, _ := d.store.LatestSeq(ctx)
+	return &StatusResult{
+		Instance:           d.cfg.Instance.Name,
+		Flatlined:          d.rec.IsFlatlined(),
+		Master:             master,
+		Agents:             agents,
+		Leases:             leases,
+		OpenObligations:    append(openO, claimedO...),
+		PendingPermissions: d.pool.PermissionBroker().ListPending(),
+		LatestSeq:          latestSeq,
+	}, nil
+}
+
+func (d *Daemon) buildMasterHistory(ctx context.Context, sinceTurnID int64) ([]HistoryTurn, error) {
+	var pivots []masterPivotRecord
+	if raw, err := d.store.GetMeta(ctx, "master_pivots"); err == nil {
+		_ = json.Unmarshal([]byte(raw), &pivots)
+	}
+	masterAtTurn := func(turnID int64) string {
+		holder := d.cfg.Instance.InitialMaster
+		for _, pv := range pivots {
+			if turnID > pv.AfterTurn {
+				holder = pv.To
+			}
+		}
+		return holder
+	}
+
+	turns, err := d.store.ListTurnsSinceID(ctx, sinceTurnID, 200)
+	if err != nil {
+		return nil, err
+	}
+	var out []HistoryTurn
+	prevMaster := ""
+	for _, t := range turns {
+		if t.AgentID != masterAtTurn(t.ID) {
+			continue
+		}
+		items, _ := d.store.GetTranscriptItems(ctx, t.ID)
+		ht := HistoryTurn{Turn: t, Items: items}
+		if prevMaster != "" && prevMaster != t.AgentID {
+			ht.PivotFrom = prevMaster
+		}
+		prevMaster = t.AgentID
+		out = append(out, ht)
+	}
+	return out, nil
+}

@@ -164,7 +164,7 @@ func (p *Pool) bootProcess(
 		if launcher != nil {
 			cmdName, cmdArgs, remoteSock = launcher(ac, p.paths.RunSock, preset)
 		} else {
-			cmdName, cmdArgs, remoteSock = defaultSSHCommand(ac, p.paths.RunSock, preset)
+			cmdName, cmdArgs, remoteSock = BuildSSHCommand(ac, p.paths.RunSock, preset)
 		}
 		cmdDir = ""
 	}
@@ -704,23 +704,6 @@ func (p *Pool) StopAll(ctx context.Context) error {
 		_ = p.store.UpdateAgentState(ctx, pr.agentID, "stopped")
 	}
 	return nil
-}
-
-func defaultSSHCommand(ac config.AgentConfig, localRunSock string, preset config.PresetConfig) (string, []string, string) {
-	target := strings.TrimPrefix(ac.Host, "ssh://")
-	remoteSock := fmt.Sprintf("/tmp/aed-%s-%s.sock", ac.ID, xidHexShort())
-	var cmdParts []string
-	cmdParts = append(cmdParts, preset.Command)
-	cmdParts = append(cmdParts, preset.Args...)
-	quotedCmd := make([]string, len(cmdParts))
-	for i, part := range cmdParts {
-		quotedCmd[i] = gitutil.ShellQuote(part)
-	}
-	remoteCmd := fmt.Sprintf("cd %s && exec %s", gitutil.ShellQuote(ac.RemoteWorkspace), strings.Join(quotedCmd, " "))
-	args := []string{"-o", "ExitOnForwardFailure=yes", "-R", remoteSock + ":" + localRunSock}
-	args = append(args, ac.SSHArgs...)
-	args = append(args, target, remoteCmd)
-	return "ssh", args, remoteSock
 }
 
 func xidHexShort() string {
