@@ -169,10 +169,10 @@ func TestM2HeterogeneousDualMCPWorktreeObligationAndTranscriptInspect(t *testing
 		},
 		MQTT: config.MQTTConfig{UnixSocket: true, GroundingPrincipals: []string{"ext:*"}},
 		Presets: map[string]config.PresetConfig{
-			// Master uses MCP-over-ACP (like codex-acp / claude-agent-acp)
-			"master_acp": {Command: mockBin, Args: []string{"-acp-mcp", "-scenario=master_inspect"}},
-			// Worker uses mcp-stdio fallback (like agy / opencode)
-			"worker_stdio": {Command: mockBin, Args: []string{"-scenario=worker_obl"}},
+			// Master uses RFD MCP-over-ACP (like claude-agent-acp / codex-acp)
+			"master_acp": {Command: mockBin, Args: []string{"-acp-mcp", "-scenario=master_inspect"}, MCPTransport: "auto"},
+			// Worker uses mcp-stdio baseline (like agy / opencode)
+			"worker_stdio": {Command: mockBin, Args: []string{"-scenario=worker_obl"}, MCPTransport: "stdio"},
 		},
 		Agents: map[string]config.AgentConfig{
 			"arch": {
@@ -224,7 +224,7 @@ func TestM2HeterogeneousDualMCPWorktreeObligationAndTranscriptInspect(t *testing
 	// Wire TurnContextProvider
 	mcpSrv2 := mcp.New(cfg, st, hb, rec, pool)
 	pool.SetMCPServer(mcpSrv2)
-	startTestMCPBridgeListener(t, paths.RunSock, mcpSrv2, pool)
+	startTestMCPBridgeListener(t, paths.MCPSock, mcpSrv2, pool)
 
 	if err := pool.StartAgent(ctx, "arch"); err != nil {
 		t.Fatalf("StartAgent arch: %v", err)
@@ -299,8 +299,8 @@ func TestPermissionAutoWorktreeAndDelegateDualRaceAndCrashRecovery(t *testing.T)
 		Instance: config.InstanceConfig{Name: "perm-test", WorkspaceAbs: ws, InitialMaster: "auto_ag", MaxGroundingTTL: 8, WakeDebounceMS: 50},
 		MQTT:     config.MQTTConfig{UnixSocket: true, GroundingPrincipals: []string{"ext:*"}},
 		Presets: map[string]config.PresetConfig{
-			"perm":  {Command: mockBin, Args: []string{"-acp-mcp", "-scenario=perm_test"}},
-			"crash": {Command: mockBin, Args: []string{"-acp-mcp", "-scenario=echo", "-crash-marker=" + crashMarker}},
+			"perm":  {Command: mockBin, Args: []string{"-acp-mcp", "-scenario=perm_test"}, MCPTransport: "auto"},
+			"crash": {Command: mockBin, Args: []string{"-acp-mcp", "-scenario=echo", "-crash-marker=" + crashMarker}, MCPTransport: "auto"},
 		},
 		Agents: map[string]config.AgentConfig{
 			"auto_ag":  {ID: "auto_ag", Preset: "perm", Worktree: "isolated", PermissionMode: "auto_worktree", Host: "local", MaxTurns: 20},

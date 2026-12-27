@@ -20,13 +20,14 @@ type Config struct {
 }
 
 type InstanceConfig struct {
-	Name               string `toml:"name"`
-	Workspace          string `toml:"workspace"`
-	WorkspaceAbs       string `toml:"-"`
-	InitialMaster      string `toml:"initial_master"`
-	MaxGroundingTTL    int    `toml:"max_grounding_ttl"`
-	WakeDebounceMS     int    `toml:"wake_debounce_ms"`
-	DefaultLeaseTTLSec int    `toml:"default_lease_ttl_sec"`
+	Name                     string `toml:"name"`
+	Workspace                string `toml:"workspace"`
+	WorkspaceAbs             string `toml:"-"`
+	InitialMaster            string `toml:"initial_master"`
+	MaxGroundingTTL          int    `toml:"max_grounding_ttl"`
+	WakeDebounceMS           int    `toml:"wake_debounce_ms"`
+	DefaultLeaseTTLSec       int    `toml:"default_lease_ttl_sec"`
+	AllowAgentMasterTransfer bool   `toml:"allow_agent_master_transfer"`
 }
 
 type MQTTConfig struct {
@@ -37,8 +38,9 @@ type MQTTConfig struct {
 }
 
 type PresetConfig struct {
-	Command string   `toml:"command"`
-	Args    []string `toml:"args"`
+	Command      string   `toml:"command"`
+	Args         []string `toml:"args"`
+	MCPTransport string   `toml:"mcp_transport"` // "stdio" (default) | "acp" | "auto"
 }
 
 type SubscriptionConfig struct {
@@ -49,6 +51,7 @@ type SubscriptionConfig struct {
 type AgentConfig struct {
 	ID              string               `toml:"-"`
 	Preset          string               `toml:"preset"`
+	Model           string               `toml:"model"`
 	Autostart       bool                 `toml:"autostart"`
 	Worktree        string               `toml:"worktree"`
 	PermissionMode  string               `toml:"permission_mode"`
@@ -72,6 +75,7 @@ type Paths struct {
 	RunLink       string
 	RuntimeDir    string
 	RunSock       string
+	MCPSock       string
 	MQTTSock      string
 }
 
@@ -129,6 +133,16 @@ func Load(path string) (*Config, error) {
 	}
 	if _, ok := cfg.Agents[cfg.Instance.InitialMaster]; !ok {
 		return nil, fmt.Errorf("instance.initial_master %q is not defined in [agents]", cfg.Instance.InitialMaster)
+	}
+
+	for name, pr := range cfg.Presets {
+		if pr.MCPTransport == "" {
+			pr.MCPTransport = "stdio"
+		}
+		if pr.MCPTransport != "stdio" && pr.MCPTransport != "acp" && pr.MCPTransport != "auto" {
+			return nil, fmt.Errorf("preset %q has invalid mcp_transport %q (want stdio, acp, or auto)", name, pr.MCPTransport)
+		}
+		cfg.Presets[name] = pr
 	}
 
 	for id, ag := range cfg.Agents {
@@ -200,6 +214,7 @@ func ResolvePaths(workspaceAbs string) (Paths, error) {
 		RunLink:       filepath.Join(stateDir, "run"),
 		RuntimeDir:    rtDir,
 		RunSock:       filepath.Join(rtDir, "run.sock"),
+		MCPSock:       filepath.Join(rtDir, "mcp.sock"),
 		MQTTSock:      filepath.Join(rtDir, "mqtt.sock"),
 	}, nil
 }

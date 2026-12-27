@@ -41,7 +41,7 @@ type HistoryTurn struct {
 	PivotFrom string                 `json:"pivot_from,omitempty"`
 }
 
-func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
+func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 	defer conn.Close()
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
@@ -61,6 +61,10 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn) {
 		var req rpcReq
 		if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
 			_ = writeLine(rpcResp{OK: false, Error: "invalid json: " + err.Error()})
+			continue
+		}
+		if mcpOnly && req.Method != "mcp.rpc" {
+			_ = writeLine(rpcResp{OK: false, Error: fmt.Sprintf("method %q not allowed on mcp socket", req.Method)})
 			continue
 		}
 

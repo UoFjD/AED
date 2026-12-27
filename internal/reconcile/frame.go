@@ -24,12 +24,13 @@ type frameData struct {
 	ActiveLeases     []store.Lease
 	UnreadPassive    int
 	RecoveryFromTurn int64
+	NeedsOrientation bool
 }
 
 func renderKernelFrame(d frameData) string {
 	var b strings.Builder
 
-	if d.TurnNumber == 1 {
+	if d.TurnNumber == 1 || d.NeedsOrientation {
 		b.WriteString(fmt.Sprintf("<aed-kernel-orientation agent=%q worktree=%q>\n", d.Agent.ID, d.Agent.WorktreePath))
 		if d.Instructions != "" {
 			b.WriteString("Role instructions: " + d.Instructions + "\n")

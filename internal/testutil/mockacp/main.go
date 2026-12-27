@@ -72,6 +72,37 @@ func (m *mockAgent) callHost(method string, params any) (rpcMsg, error) {
 }
 
 func (m *mockAgent) callMCPTool(name string, args any) (string, bool, error) {
+	if *flagACPMCP {
+		// Real MCP-over-ACP RFD wire format: flat params + {"result": ...} carrier
+		resp, err := m.callHost("mcp/message", map[string]any{
+			"serverId":  m.mcpServerID,
+			"requestId": fmt.Sprintf("mcp-req:%d", m.nextID.Add(1)),
+			"method":    "tools/call",
+			"params": map[string]any{
+				"name":      name,
+				"arguments": args,
+			},
+		})
+		if err != nil {
+			return "", true, err
+		}
+		var carrier struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(resp.Result, &carrier); err != nil {
+			return string(resp.Result), true, nil
+		}
+		if len(carrier.Result.Content) > 0 {
+			return carrier.Result.Content[0].Text, carrier.Result.IsError, nil
+		}
+		return string(resp.Result), carrier.Result.IsError, nil
+	}
+
 	reqPayload := map[string]any{
 		"jsonrpc": "2.0",
 		"id":      m.nextID.Add(1),
@@ -81,35 +112,22 @@ func (m *mockAgent) callMCPTool(name string, args any) (string, bool, error) {
 			"arguments": args,
 		},
 	}
-
-	var rawResp []byte
-	if *flagACPMCP {
-		resp, err := m.callHost("mcp/message", map[string]any{
-			"serverId": m.mcpServerID,
-			"message":  reqPayload,
-		})
-		if err != nil {
-			return "", true, err
-		}
-		rawResp = resp.Result
-	} else {
-		if m.mcpStdin == nil {
-			return "", true, fmt.Errorf("no stdio mcp server launched")
-		}
-		m.mcpMu.Lock()
-		b, _ := json.Marshal(reqPayload)
-		_, err := m.mcpStdin.Write(append(b, '\n'))
-		if err != nil {
-			m.mcpMu.Unlock()
-			return "", true, err
-		}
-		if !m.mcpScanner.Scan() {
-			m.mcpMu.Unlock()
-			return "", true, fmt.Errorf("mcp stdio closed")
-		}
-		rawResp = append([]byte(nil), m.mcpScanner.Bytes()...)
-		m.mcpMu.Unlock()
+	if m.mcpStdin == nil {
+		return "", true, fmt.Errorf("no stdio mcp server launched")
 	}
+	m.mcpMu.Lock()
+	b, _ := json.Marshal(reqPayload)
+	_, err := m.mcpStdin.Write(append(b, '\n'))
+	if err != nil {
+		m.mcpMu.Unlock()
+		return "", true, err
+	}
+	if !m.mcpScanner.Scan() {
+		m.mcpMu.Unlock()
+		return "", true, fmt.Errorf("mcp stdio closed")
+	}
+	rawResp := append([]byte(nil), m.mcpScanner.Bytes()...)
+	m.mcpMu.Unlock()
 
 	var parsed struct {
 		Result struct {
@@ -141,6 +159,17 @@ func (m *mockAgent) startStdioMCP(servers []struct {
 		}
 		if srv.Type == "acp" {
 			m.mcpServerID = srv.ServerID
+			// Exercise real RFD server/discover handshake immediately
+			go func(sid string) {
+				_, _ = m.callHost("mcp/message", map[string]any{
+					"serverId":  sid,
+					"requestId": "mcp-discover:0",
+					"method":    "server/discover",
+					"params": map[string]any{
+						"_meta": map[string]any{"io.modelcontextprotocol/protocolVersion": "2026-07-28"},
+					},
+				})
+			}(srv.ServerID)
 			return
 		}
 		if srv.Command != "" {

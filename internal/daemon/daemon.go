@@ -30,6 +30,7 @@ type Daemon struct {
 	mcpSrv *mcp.Server
 	rec    *reconcile.Reconciler
 	ln     net.Listener
+	mcpLn  net.Listener
 
 	mu           sync.Mutex
 	shutdownFunc context.CancelFunc
@@ -136,35 +137,38 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.rec.SetOnAgentExpired(d.pool.HandleAgentExpired)
 	d.pool.SetPermissionForwarder(d.broadcastPermissionRequest)
 
-	// 7. Open run.sock BEFORE starting autostart agents so mcp-stdio agents can connect immediately
-	_ = os.Remove(d.paths.RunSock)
-	ln, err := net.Listen("unix", d.paths.RunSock)
+	// 7. Open worker-only mcp.sock BEFORE starting autostart agents so mcp-stdio children can connect immediately (P0-4)
+	_ = os.Remove(d.paths.MCPSock)
+	mcpLn, err := net.Listen("unix", d.paths.MCPSock)
 	if err != nil {
-		return fmt.Errorf("listen run.sock: %w", err)
+		return fmt.Errorf("listen mcp.sock: %w", err)
 	}
-	_ = os.Chmod(d.paths.RunSock, 0o600)
-	d.ln = ln
+	_ = os.Chmod(d.paths.MCPSock, 0o600)
+	d.mcpLn = mcpLn
 	defer func() {
-		_ = ln.Close()
-		_ = os.Remove(d.paths.RunSock)
+		_ = mcpLn.Close()
+		_ = os.Remove(d.paths.MCPSock)
 	}()
 
 	var acceptWG sync.WaitGroup
-	acceptWG.Add(1)
-	go func() {
-		defer acceptWG.Done()
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
+	acceptLoop := func(l net.Listener, mcpOnly bool) {
+		acceptWG.Add(1)
+		go func() {
+			defer acceptWG.Done()
+			for {
+				conn, err := l.Accept()
+				if err != nil {
+					return
+				}
+				acceptWG.Add(1)
+				go func(c net.Conn) {
+					defer acceptWG.Done()
+					d.handleConn(runCtx, c, mcpOnly)
+				}(conn)
 			}
-			acceptWG.Add(1)
-			go func(c net.Conn) {
-				defer acceptWG.Done()
-				d.handleConn(runCtx, c)
-			}(conn)
-		}
-	}()
+		}()
+	}
+	acceptLoop(mcpLn, true)
 
 	// 8. Register all configured static agents & start autostart=true agents (dock at Idle, 0 tokens)
 	for id, ac := range d.cfg.Agents {
@@ -187,6 +191,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 		for _, sub := range ac.Subscriptions {
 			_ = st.SetSubscription(runCtx, id, sub.Filter, sub.Wake, 0)
 		}
+	}
+	for id, ac := range d.cfg.Agents {
 		if ac.Autostart {
 			if err := d.pool.StartAgent(runCtx, id); err != nil {
 				_ = st.UpdateAgentState(runCtx, id, "fault")
@@ -197,10 +203,25 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// 9. Start wake reconciler
 	d.rec.Start(runCtx)
 
+	// 10. Open control-plane run.sock LAST so daemon.IsRunning() becomes true only once all autostart agents are ready
+	_ = os.Remove(d.paths.RunSock)
+	ln, err := net.Listen("unix", d.paths.RunSock)
+	if err != nil {
+		return fmt.Errorf("listen run.sock: %w", err)
+	}
+	_ = os.Chmod(d.paths.RunSock, 0o600)
+	d.ln = ln
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(d.paths.RunSock)
+	}()
+	acceptLoop(ln, false)
+
 	<-runCtx.Done()
 
 	// Graceful shutdown
 	_ = ln.Close()
+	_ = mcpLn.Close()
 	d.rec.Stop()
 	_ = d.pool.StopAll(context.Background())
 	acceptWG.Wait()

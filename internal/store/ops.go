@@ -342,6 +342,33 @@ func (s *Store) ListEventsSince(ctx context.Context, topicFilter string, sinceSe
 	return out, rows.Err()
 }
 
+func (s *Store) GetEventsBySeqs(ctx context.Context, seqs []int64) ([]Event, error) {
+	if len(seqs) == 0 {
+		return nil, nil
+	}
+	placeholders := make([]string, len(seqs))
+	args := make([]any, len(seqs))
+	for i, seq := range seqs {
+		placeholders[i] = "?"
+		args[i] = seq
+	}
+	rows, err := s.rdb.QueryContext(ctx,
+		`SELECT `+eventCols+` FROM events WHERE seq IN (`+strings.Join(placeholders, ",")+`) ORDER BY seq ASC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Event
+	for rows.Next() {
+		ev, err := scanEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) ListAllEventsSince(ctx context.Context, sinceSeq int64) ([]Event, error) {
 	rows, err := s.rdb.QueryContext(ctx,
 		`SELECT `+eventCols+` FROM events WHERE seq > ? ORDER BY seq ASC`, sinceSeq)
@@ -1149,6 +1176,154 @@ func (s *Store) ExpireLeases(ctx context.Context, nowMs int64) ([]Lease, error) 
 
 // --- Turns, Transcripts & File Touches ---
 
+// CommitWakeTurn atomically commits wait trigger, wake_delivered rows, cursor advance,
+// optional mask reset, and a status='pending' turn row in a single SQLite transaction (P0-3).
+func (s *Store) CommitWakeTurn(ctx context.Context, p WakeCommitParams) (*Turn, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	if p.WaitID != "" {
+		trigBy := p.TriggeredBy
+		if trigBy == "" {
+			b, _ := json.Marshal(p.TriggerSeqs)
+			trigBy = string(b)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE waits SET status = 'triggered', triggered_by_json = ? WHERE id = ? AND status = 'armed'`,
+			trigBy, p.WaitID); err != nil {
+			return nil, err
+		}
+	}
+	if len(p.TriggerSeqs) > 0 {
+		stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO wake_delivered(agent_id, event_seq) VALUES (?, ?)`)
+		if err != nil {
+			return nil, err
+		}
+		for _, seq := range p.TriggerSeqs {
+			if _, err := stmt.ExecContext(ctx, p.AgentID, seq); err != nil {
+				stmt.Close()
+				return nil, err
+			}
+		}
+		stmt.Close()
+	}
+	if p.AdvanceWakeSeq > 0 {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE agents SET last_wake_eval_seq = MAX(last_wake_eval_seq, ?) WHERE id = ?`,
+			p.AdvanceWakeSeq, p.AgentID); err != nil {
+			return nil, err
+		}
+	}
+	if p.ResetMask {
+		if _, err := tx.ExecContext(ctx, `UPDATE agents SET mask_non_irq = 0 WHERE id = ?`, p.AgentID); err != nil {
+			return nil, err
+		}
+	}
+
+	trigSeqs := p.TriggerSeqs
+	if trigSeqs == nil {
+		trigSeqs = []int64{}
+	}
+	trigJSON, _ := json.Marshal(trigSeqs)
+	now := nowMS()
+	res, err := tx.ExecContext(ctx, `
+		INSERT INTO turns(agent_id, trigger_seqs_json, inherited_ttl, status, wake_type, wait_id, human_prompt, git_start_json, started_at)
+		VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+		p.AgentID, string(trigJSON), p.InheritedTTL, nullStr(p.WakeType), nullStr(p.WaitID), nullStr(p.HumanPrompt), marshalAnchor(p.GitStart), now)
+	if err != nil {
+		return nil, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &Turn{
+		ID: id, AgentID: p.AgentID, TriggerSeqs: trigSeqs, InheritedTTL: p.InheritedTTL,
+		Status: "pending", WakeType: p.WakeType, WaitID: p.WaitID, HumanPrompt: p.HumanPrompt,
+		GitStart: p.GitStart, StartedAt: now,
+	}, nil
+}
+
+func (s *Store) MarkTurnRunning(ctx context.Context, turnID int64, gitStart *GitAnchor) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	_, err := s.wdb.ExecContext(ctx,
+		`UPDATE turns SET status = 'running', git_start_json = COALESCE(?, git_start_json) WHERE id = ?`,
+		marshalAnchor(gitStart), turnID)
+	return err
+}
+
+func (s *Store) ListPendingTurns(ctx context.Context, agentID string) ([]Turn, error) {
+	q := `SELECT ` + turnCols + ` FROM turns WHERE status = 'pending'`
+	var args []any
+	if agentID != "" {
+		q += ` AND agent_id = ?`
+		args = append(args, agentID)
+	}
+	q += ` ORDER BY id ASC`
+	rows, err := s.rdb.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Turn
+	for rows.Next() {
+		t, err := scanTurn(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// MarkInterruptedRunningTurns marks any turns left in status='running' from a prior crash as interrupted
+// and returns the affected agent IDs (with their latest interrupted turn ID) so they receive recovery notice.
+func (s *Store) MarkInterruptedRunningTurns(ctx context.Context) (map[string]int64, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `SELECT id, agent_id FROM turns WHERE status = 'running' ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	affected := make(map[string]int64)
+	for rows.Next() {
+		var id int64
+		var aid string
+		if err := rows.Scan(&id, &aid); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		affected[aid] = id
+	}
+	rows.Close()
+	if len(affected) > 0 {
+		now := nowMS()
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE turns SET status = 'interrupted', stop_reason = 'interrupted', ended_at = ? WHERE status = 'running'`, now); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return affected, nil
+}
+
 func (s *Store) StartTurn(ctx context.Context, agentID string, triggerSeqs []int64, inheritedTTL int, gitStart *GitAnchor) (*Turn, error) {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
@@ -1158,8 +1333,8 @@ func (s *Store) StartTurn(ctx context.Context, agentID string, triggerSeqs []int
 	trigJSON, _ := json.Marshal(triggerSeqs)
 	now := nowMS()
 	res, err := s.wdb.ExecContext(ctx, `
-		INSERT INTO turns(agent_id, trigger_seqs_json, inherited_ttl, git_start_json, started_at)
-		VALUES (?, ?, ?, ?, ?)`,
+		INSERT INTO turns(agent_id, trigger_seqs_json, inherited_ttl, status, git_start_json, started_at)
+		VALUES (?, ?, ?, 'running', ?, ?)`,
 		agentID, string(trigJSON), inheritedTTL, marshalAnchor(gitStart), now)
 	if err != nil {
 		return nil, err
@@ -1170,7 +1345,7 @@ func (s *Store) StartTurn(ctx context.Context, agentID string, triggerSeqs []int
 	}
 	return &Turn{
 		ID: id, AgentID: agentID, TriggerSeqs: triggerSeqs,
-		InheritedTTL: inheritedTTL, GitStart: gitStart, StartedAt: now,
+		InheritedTTL: inheritedTTL, Status: "running", GitStart: gitStart, StartedAt: now,
 	}, nil
 }
 
@@ -1180,7 +1355,7 @@ func (s *Store) EndTurn(ctx context.Context, turnID int64, gitEnd *GitAnchor, in
 	now := nowMS()
 	_, err := s.wdb.ExecContext(ctx, `
 		UPDATE turns
-		SET git_end_json = ?, input_tokens = ?, cached_tokens = ?, output_tokens = ?, stop_reason = ?, ended_at = ?
+		SET status = 'completed', git_end_json = ?, input_tokens = ?, cached_tokens = ?, output_tokens = ?, stop_reason = ?, ended_at = ?
 		WHERE id = ?`,
 		marshalAnchor(gitEnd), inTok, cachedTok, outTok, stopReason, now, turnID)
 	return err
@@ -1189,16 +1364,20 @@ func (s *Store) EndTurn(ctx context.Context, turnID int64, gitEnd *GitAnchor, in
 func scanTurn(sc interface{ Scan(...any) error }) (Turn, error) {
 	var t Turn
 	var trigStr string
-	var gs, ge, sr sql.NullString
+	var status, wt, wid, hp, gs, ge, sr sql.NullString
 	var ended sql.NullInt64
 	err := sc.Scan(
-		&t.ID, &t.AgentID, &trigStr, &t.InheritedTTL, &gs, &ge,
+		&t.ID, &t.AgentID, &trigStr, &t.InheritedTTL, &status, &wt, &wid, &hp, &gs, &ge,
 		&t.InputTokens, &t.CachedTokens, &t.OutputTokens, &sr, &t.StartedAt, &ended,
 	)
 	if err != nil {
 		return Turn{}, err
 	}
 	_ = json.Unmarshal([]byte(trigStr), &t.TriggerSeqs)
+	t.Status = status.String
+	t.WakeType = wt.String
+	t.WaitID = wid.String
+	t.HumanPrompt = hp.String
 	t.GitStart = unmarshalAnchor(gs)
 	t.GitEnd = unmarshalAnchor(ge)
 	t.StopReason = sr.String
@@ -1206,8 +1385,8 @@ func scanTurn(sc interface{ Scan(...any) error }) (Turn, error) {
 	return t, nil
 }
 
-const turnCols = `id, agent_id, trigger_seqs_json, inherited_ttl, git_start_json, git_end_json,
-	input_tokens, cached_tokens, output_tokens, stop_reason, started_at, ended_at`
+const turnCols = `id, agent_id, trigger_seqs_json, inherited_ttl, status, wake_type, wait_id, human_prompt,
+	git_start_json, git_end_json, input_tokens, cached_tokens, output_tokens, stop_reason, started_at, ended_at`
 
 func (s *Store) GetTurn(ctx context.Context, turnID int64) (*Turn, error) {
 	row := s.rdb.QueryRowContext(ctx, `SELECT `+turnCols+` FROM turns WHERE id = ?`, turnID)

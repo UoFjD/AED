@@ -125,6 +125,14 @@ func (p *Pool) StartAgent(ctx context.Context, agentID string) error {
 		}
 	}
 
+	// P0-2: Preserve persisted acp_session_id and turns_used across full AED instance restarts.
+	existingSessionID := ""
+	existingTurnsUsed := 0
+	if prev, err := p.store.GetAgent(ctx, agentID); err == nil {
+		existingSessionID = prev.ACPSessionID
+		existingTurnsUsed = prev.TurnsUsed
+	}
+
 	if err := p.store.UpsertAgent(ctx, store.Agent{
 		ID:           agentID,
 		Preset:       ac.Preset,
@@ -144,7 +152,7 @@ func (p *Pool) StartAgent(ctx context.Context, agentID string) error {
 		}
 	}
 
-	_, err := p.bootProcess(ctx, agentID, ac, preset, wtPath, "", "", 0)
+	_, err := p.bootProcess(ctx, agentID, ac, preset, wtPath, existingSessionID, "", 0, existingTurnsUsed > 0)
 	return err
 }
 
@@ -157,6 +165,7 @@ func (p *Pool) bootProcess(
 	resumeSessionID string,
 	forkFromSessionID string,
 	priorCrashes int,
+	hadPriorTurns bool,
 ) (bool, error) {
 	p.mu.RLock()
 	if p.stopped {
@@ -173,10 +182,11 @@ func (p *Pool) bootProcess(
 		p.mu.RLock()
 		launcher := p.sshLauncher
 		p.mu.RUnlock()
+		// P0-4: Forward ONLY the restricted worker mcp.sock (NEVER the control-plane run.sock).
 		if launcher != nil {
-			cmdName, cmdArgs, remoteSock = launcher(ac, p.paths.RunSock, preset)
+			cmdName, cmdArgs, remoteSock = launcher(ac, p.paths.MCPSock, preset)
 		} else {
-			cmdName, cmdArgs, remoteSock = BuildSSHCommand(ac, p.paths.RunSock, preset)
+			cmdName, cmdArgs, remoteSock = BuildSSHCommand(ac, p.paths.MCPSock, preset)
 		}
 		cmdDir = ""
 	}
@@ -190,12 +200,21 @@ func (p *Pool) bootProcess(
 	reqHandler := func(rctx context.Context, method string, params json.RawMessage) (any, *rpcErrObj) {
 		switch method {
 		case "mcp/message", "mcp/request":
+			// P0-1: Support official MCP-over-ACP RFD flat envelope:
+			// {"serverId":"aed:<id>","requestId":"...","method":"server/discover","params":{...}}
+			// returning carrier {"result":...} or {"error":...}, plus legacy {"message":{...}} fallback.
 			var env struct {
-				ServerID string          `json:"serverId"`
-				Message  json.RawMessage `json:"message"`
+				ServerID  string          `json:"serverId"`
+				RequestID string          `json:"requestId"`
+				Method    string          `json:"method"`
+				Params    json.RawMessage `json:"params"`
+				Message   json.RawMessage `json:"message"`
 			}
 			if err := json.Unmarshal(params, &env); err != nil {
 				return nil, &rpcErrObj{Code: -32602, Message: err.Error()}
+			}
+			if env.ServerID != "" && env.ServerID != "aed:"+agentID {
+				return nil, &rpcErrObj{Code: -32002, Message: fmt.Sprintf("unknown mcp serverId %q", env.ServerID)}
 			}
 			p.mu.RLock()
 			srv := p.mcpSrv
@@ -203,13 +222,19 @@ func (p *Pool) bootProcess(
 			if srv == nil {
 				return nil, &rpcErrObj{Code: -32000, Message: "mcp server unavailable"}
 			}
-			respBytes, err := srv.HandleJSONRPC(rctx, agentID, env.Message)
-			if err != nil {
-				return nil, &rpcErrObj{Code: -32000, Message: err.Error()}
+			if env.Method != "" {
+				return srv.HandleACPMCPMethod(rctx, agentID, env.Method, env.Params), nil
 			}
-			var decoded any
-			_ = json.Unmarshal(respBytes, &decoded)
-			return decoded, nil
+			if len(env.Message) > 0 {
+				respBytes, err := srv.HandleJSONRPC(rctx, agentID, env.Message)
+				if err != nil {
+					return nil, &rpcErrObj{Code: -32000, Message: err.Error()}
+				}
+				var decoded any
+				_ = json.Unmarshal(respBytes, &decoded)
+				return decoded, nil
+			}
+			return nil, &rpcErrObj{Code: -32602, Message: "mcp/message missing method"}
 
 		case "session/request_permission":
 			var pp PermissionParams
@@ -250,15 +275,16 @@ func (p *Pool) bootProcess(
 		return false, fmt.Errorf("acp initialize %s: %w", agentID, err)
 	}
 
-	// Build dual MCP injection config (PRD §7.1)
+	// Build dual MCP injection config (P0-1: default "stdio" baseline; "auto"/"acp" use RFD MCP-over-ACP)
+	useACPMCP := preset.MCPTransport == "acp" || (preset.MCPTransport == "auto" && caps.MCPACP)
 	var mcpServers []map[string]any
-	if caps.MCPACP {
+	if useACPMCP {
 		mcpServers = []map[string]any{
 			{"type": "acp", "name": "aed", "serverId": "aed:" + agentID},
 		}
 	} else {
 		aedBin := p.aedBinPath
-		sockForMCP := p.paths.RunSock
+		sockForMCP := p.paths.MCPSock
 		if ac.Host != "" && ac.Host != "local" {
 			aedBin = ac.RemoteAEDBin
 			if aedBin == "" {
@@ -339,6 +365,17 @@ func (p *Pool) bootProcess(
 		var s struct{ SessionID string `json:"sessionId"` }
 		_ = json.Unmarshal(res, &s)
 		sessID = s.SessionID
+		if hadPriorTurns {
+			rebuilt = true
+		}
+	}
+
+	// Optional explicit model selection via ACP session/set_model (best-effort)
+	if ac.Model != "" && sessID != "" {
+		_, _ = cl.call(initCtx, "session/set_model", map[string]any{
+			"sessionId": sessID,
+			"modelId":   ac.Model,
+		})
 	}
 
 	proc := &agentProc{
@@ -438,7 +475,7 @@ func (p *Pool) watchCrash(proc *agentProc, ac config.AgentConfig, preset config.
 		if proc.stopping.Load() {
 			return
 		}
-		_, err := p.bootProcess(ctx, proc.agentID, ac, preset, proc.worktreePath, proc.sessionID, "", nextCrashes)
+		_, err := p.bootProcess(ctx, proc.agentID, ac, preset, proc.worktreePath, proc.sessionID, "", nextCrashes, true)
 		if err == nil {
 			if onReconcile != nil {
 				onReconcile()
@@ -715,7 +752,7 @@ func (p *Pool) Spawn(ctx context.Context, parentID string, req mcp.SpawnRequest)
 	_ = p.store.SetSubscription(ctx, req.Name, "inbox/"+req.Name, true, 0)
 	_ = p.store.SetSubscription(ctx, req.Name, "irq/critical/#", true, 0)
 
-	forkedOK, err := p.bootProcess(ctx, req.Name, childAC, preset, wtPath, "", forkFromSession, 0)
+	forkedOK, err := p.bootProcess(ctx, req.Name, childAC, preset, wtPath, "", forkFromSession, 0, false)
 	if err != nil {
 		_ = p.store.UpdateAgentState(ctx, req.Name, "stopped")
 		if req.Worktree == "isolated" {

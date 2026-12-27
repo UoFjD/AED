@@ -117,6 +117,10 @@ type Turn struct {
 	AgentID      string     `json:"agent_id"`
 	TriggerSeqs  []int64    `json:"trigger_seqs"`
 	InheritedTTL int        `json:"inherited_ttl"`
+	Status       string     `json:"status"` // "pending" | "running" | "completed" | "interrupted"
+	WakeType     string     `json:"wake_type,omitempty"`
+	WaitID       string     `json:"wait_id,omitempty"`
+	HumanPrompt  string     `json:"human_prompt,omitempty"`
 	GitStart     *GitAnchor `json:"git_start,omitempty"`
 	GitEnd       *GitAnchor `json:"git_end,omitempty"`
 	InputTokens  int        `json:"input_tokens"`
@@ -125,6 +129,19 @@ type Turn struct {
 	StopReason   string     `json:"stop_reason,omitempty"`
 	StartedAt    int64      `json:"started_at"`
 	EndedAt      *int64     `json:"ended_at,omitempty"`
+}
+
+type WakeCommitParams struct {
+	AgentID        string
+	TriggerSeqs    []int64
+	InheritedTTL   int
+	WakeType       string
+	WaitID         string
+	TriggeredBy    string
+	AdvanceWakeSeq int64
+	ResetMask      bool
+	HumanPrompt    string
+	GitStart       *GitAnchor
 }
 
 type TranscriptItem struct {

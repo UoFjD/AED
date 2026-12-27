@@ -555,6 +555,9 @@ func (s *Server) toolLease(ctx context.Context, ag *store.Agent, raw json.RawMes
 		if in.TargetAgent == "" {
 			return nil, fmt.Errorf("[EINVAL] target_agent is required for transfer")
 		}
+		if in.Resource == "role/master" && !s.cfg.Instance.AllowAgentMasterTransfer {
+			return nil, fmt.Errorf("[EPERM] agent-initiated role/master transfer is disabled; use 'aed master set' or enable instance.allow_agent_master_transfer")
+		}
 		if !config.HasCapability(ag.Capabilities, "lease:"+in.Resource) {
 			return nil, fmt.Errorf("[EPERM] agent %q lacks lease capability for %q", ag.ID, in.Resource)
 		}

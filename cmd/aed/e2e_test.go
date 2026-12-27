@@ -59,10 +59,12 @@ wake_debounce_ms = 50
 [presets.master_acp]
 command = "` + mockBin + `"
 args = ["-acp-mcp", "-scenario=master_inspect"]
+mcp_transport = "auto"
 
 [presets.worker_stdio]
 command = "` + mockBin + `"
 args = ["-scenario=worker_obl"]
+mcp_transport = "stdio"
 
 [agents.arch]
 preset = "master_acp"

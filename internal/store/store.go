@@ -34,6 +34,15 @@ func Open(dbPath string) (*Store, error) {
 		_ = wdb.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
+	// Idempotent column migrations for databases created before P0-3 transactional turns
+	for _, stmt := range []string{
+		`ALTER TABLE turns ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'`,
+		`ALTER TABLE turns ADD COLUMN wake_type TEXT`,
+		`ALTER TABLE turns ADD COLUMN wait_id TEXT`,
+		`ALTER TABLE turns ADD COLUMN human_prompt TEXT`,
+	} {
+		_, _ = wdb.Exec(stmt)
+	}
 
 	readDSN := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=foreign_keys(ON)", dbPath)
 	rdb, err := sql.Open("sqlite", readDSN)

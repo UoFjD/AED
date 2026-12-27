@@ -98,9 +98,9 @@ func TestM4RemoteSSHReverseSocketMCPForwarding(t *testing.T) {
 	mcpSrv := mcp.New(cfg, st, hb, nil, nil)
 	pool := harness.NewPool(cfg, st, hb, paths, mcpSrv, bridgeBin)
 	defer pool.StopAll(ctx)
-	startTestMCPBridgeListener(t, paths.RunSock, mcpSrv, pool)
+	startTestMCPBridgeListener(t, paths.MCPSock, mcpSrv, pool)
 
-	// Start simulated SSH -R Unix socket forwarder: remoteSock -> paths.RunSock
+	// Start simulated SSH -R Unix socket forwarder: remoteSock -> paths.MCPSock
 	ln, err := net.Listen("unix", remoteSock)
 	if err != nil {
 		t.Fatalf("listen remoteSock: %v", err)
@@ -114,7 +114,7 @@ func TestM4RemoteSSHReverseSocketMCPForwarding(t *testing.T) {
 			}
 			go func(c net.Conn) {
 				defer c.Close()
-				lc, err := net.Dial("unix", paths.RunSock)
+				lc, err := net.Dial("unix", paths.MCPSock)
 				if err != nil {
 					return
 				}

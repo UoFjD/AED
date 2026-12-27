@@ -132,6 +132,13 @@ func (r *Reconciler) SetRecoveryNotice(agentID string, prevTurn int64) {
 
 func (r *Reconciler) Start(ctx context.Context) {
 	r.baseCtx, r.cancel = context.WithCancel(ctx)
+	// P0-3 crash recovery: mark any leftover 'running' turns from a prior crash as interrupted
+	// so affected agents get recovery-notice without blindly re-running partial side effects.
+	if affected, err := r.store.MarkInterruptedRunningTurns(ctx); err == nil {
+		for aid, tid := range affected {
+			r.SetRecoveryNotice(aid, tid)
+		}
+	}
 	r.wg.Add(1)
 	go r.loop()
 	r.TriggerReconcile()
@@ -385,6 +392,13 @@ func (r *Reconciler) reconcileOnce() {
 			if cb != nil {
 				cb(ctx, ag)
 			}
+			continue
+		}
+
+		// Priority 0 (P0-3): Replay any atomically committed 'pending' turn left over from a crash
+		if pending, err := r.store.ListPendingTurns(ctx, ag.ID); err == nil && len(pending) > 0 {
+			r.dispatchExistingTurn(ag, &pending[0], nil)
+			anyRunning = true
 			continue
 		}
 
@@ -764,7 +778,7 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) {
 	delete(r.recoveryNotice, ag.ID)
 	r.mu.Unlock()
 
-	// Determine inherited TTL & trigger seqs
+	// Determine inherited TTL, trigger seqs, and atomic wake commit params (P0-3)
 	var trigSeqs []int64
 	inheritedTTL := 0
 	var maxEvSeq int64
@@ -777,7 +791,9 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) {
 			maxEvSeq = ev.Seq
 		}
 	}
+	humanPromptText := ""
 	if cand.humanReq != nil {
+		humanPromptText = cand.humanReq.text
 		inheritedTTL = r.cfg.Instance.MaxGroundingTTL
 		if cand.humanReq.eventSeq > 0 {
 			trigSeqs = append(trigSeqs, cand.humanReq.eventSeq)
@@ -789,36 +805,42 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) {
 		if inheritedTTL == 0 {
 			inheritedTTL = 1
 		}
-		// Reset mask_non_irq on await timeout per PRD §5.2
-		_ = r.store.UpdateAgentMask(ctx, ag.ID, false)
 	} else if cand.wakeType == "await_triggered" && inheritedTTL == 0 {
 		inheritedTTL = 1
 	}
 
-	// Trigger wait if applicable
+	trigBy := ""
 	if cand.waitID != "" {
-		trigBy := `"timeout"`
-		if !cand.timeoutWait {
+		if cand.timeoutWait {
+			trigBy = `"timeout"`
+		} else {
 			b, _ := json.Marshal(trigSeqs)
 			trigBy = string(b)
 		}
-		_ = r.store.TriggerWait(ctx, cand.waitID, trigBy)
 	}
-
-	// Commit wake delivery; ONLY advance last_wake_eval_seq for contiguous subscription wakes when unmasked
-	// so out-of-order triggers (human_prompt, await_triggered, NMI) never jump over earlier un-delivered wake events.
-	_ = r.store.RecordWakeDelivered(ctx, ag.ID, trigSeqs)
+	var advWakeSeq int64
 	if cand.wakeType == "subscription" && !ag.MaskNonIRQ && maxEvSeq > 0 {
-		_ = r.store.UpdateAgentCursors(ctx, ag.ID, &maxEvSeq, nil)
+		advWakeSeq = maxEvSeq
 	}
 
-	seqNow, _ := r.store.LatestSeq(ctx)
 	var gitStart *store.GitAnchor
 	if r.gitSampler != nil {
 		gitStart, _ = r.gitSampler(ctx, ag)
 	}
 
-	turn, err := r.store.StartTurn(ctx, ag.ID, trigSeqs, inheritedTTL, gitStart)
+	// Single atomic SQLite transaction: wait trigger + wake_delivered + cursor advance + pending turn row
+	turn, err := r.store.CommitWakeTurn(ctx, store.WakeCommitParams{
+		AgentID:        ag.ID,
+		TriggerSeqs:    trigSeqs,
+		InheritedTTL:   inheritedTTL,
+		WakeType:       cand.wakeType,
+		WaitID:         cand.waitID,
+		TriggeredBy:    trigBy,
+		AdvanceWakeSeq: advWakeSeq,
+		ResetMask:      cand.timeoutWait,
+		HumanPrompt:    humanPromptText,
+		GitStart:       gitStart,
+	})
 	if err != nil {
 		r.mu.Lock()
 		delete(r.activeTurns, ag.ID)
@@ -830,16 +852,66 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) {
 		return
 	}
 
+	r.runCommittedTurn(turnCtx, turnCancel, at, ag, turn, cand.events, recoveryPrev, cand.humanReq)
+}
+
+func (r *Reconciler) dispatchExistingTurn(ag store.Agent, turn *store.Turn, hreq *humanPromptReq) {
+	ctx := r.baseCtx
+	r.mu.Lock()
+	if r.flatlined {
+		r.mu.Unlock()
+		return
+	}
+	if _, running := r.activeTurns[ag.ID]; running {
+		r.mu.Unlock()
+		return
+	}
+	if r.deadlockTimer != nil {
+		r.deadlockTimer.Stop()
+		r.deadlockTimer = nil
+	}
+	if db, ok := r.debounces[ag.ID]; ok {
+		db.timer.Stop()
+		delete(r.debounces, ag.ID)
+	}
+	turnCtx, turnCancel := context.WithCancel(ctx)
+	at := &activeTurnState{cancel: turnCancel}
+	r.activeTurns[ag.ID] = at
+	recoveryPrev := r.recoveryNotice[ag.ID]
+	delete(r.recoveryNotice, ag.ID)
+	r.mu.Unlock()
+
+	evs, _ := r.store.GetEventsBySeqs(ctx, turn.TriggerSeqs)
+	r.runCommittedTurn(turnCtx, turnCancel, at, ag, turn, evs, recoveryPrev, hreq)
+}
+
+func (r *Reconciler) runCommittedTurn(
+	turnCtx context.Context,
+	turnCancel context.CancelFunc,
+	at *activeTurnState,
+	ag store.Agent,
+	turn *store.Turn,
+	events []store.Event,
+	recoveryPrev int64,
+	hreq *humanPromptReq,
+) {
+	ctx := r.baseCtx
+	seqNow, _ := r.store.LatestSeq(ctx)
+	gitStart := turn.GitStart
+	if gitStart == nil && r.gitSampler != nil {
+		gitStart, _ = r.gitSampler(ctx, ag)
+	}
+	_ = r.store.MarkTurnRunning(ctx, turn.ID, gitStart)
+
 	r.mu.Lock()
 	at.turnID = turn.ID
 	at.startSeq = seqNow
-	at.ttl = inheritedTTL
+	at.ttl = turn.InheritedTTL
 	r.mu.Unlock()
 
 	_ = r.store.UpdateAgentState(ctx, ag.ID, "running")
 	r.publishState(ag.ID, "running", turn.ID, ag.ContextTokensEst)
 
-	// Gather kernel frame context
 	activeObls := r.activeObligationsFor(ctx, ag.ID)
 	activeLeases, _ := r.store.ListActiveLeases(ctx, ag.ID)
 	unreadPassive, _ := r.store.CountUnreadInbox(ctx, ag.ID)
@@ -848,11 +920,15 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) {
 	if ac, ok := r.cfg.Agents[ag.ID]; ok {
 		instructions = ac.Instructions
 	}
-	humanPromptText := ""
+	humanPromptText := turn.HumanPrompt
 	var onUpdate func(any)
-	if cand.humanReq != nil {
-		humanPromptText = cand.humanReq.text
-		onUpdate = cand.humanReq.onUpdate
+	if hreq != nil {
+		humanPromptText = hreq.text
+		onUpdate = hreq.onUpdate
+	}
+	wakeType := turn.WakeType
+	if wakeType == "" {
+		wakeType = "subscription"
 	}
 
 	turnNumber := ag.TurnsUsed + 1
@@ -861,17 +937,18 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) {
 		Instructions:     instructions,
 		TurnNumber:       turnNumber,
 		SeqNow:           seqNow,
-		InheritedTTL:     inheritedTTL,
+		InheritedTTL:     turn.InheritedTTL,
 		MaxTTL:           r.cfg.Instance.MaxGroundingTTL,
 		Git:              gitStart,
-		WakeType:         cand.wakeType,
-		WaitID:           cand.waitID,
-		Events:           cand.events,
+		WakeType:         wakeType,
+		WaitID:           turn.WaitID,
+		Events:           events,
 		HumanPrompt:      humanPromptText,
 		ActiveObls:       activeObls,
 		ActiveLeases:     activeLeases,
 		UnreadPassive:    unreadPassive,
 		RecoveryFromTurn: recoveryPrev,
+		NeedsOrientation: recoveryPrev > 0,
 	})
 
 	_, _ = r.store.AppendTranscript(ctx, store.TranscriptItem{
@@ -904,8 +981,8 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) {
 				AgentID:      ag.ID,
 				TurnNumber:   turnNumber,
 				StartSeq:     seqNow,
-				TriggerSeqs:  trigSeqs,
-				InheritedTTL: inheritedTTL,
+				TriggerSeqs:  turn.TriggerSeqs,
+				InheritedTTL: turn.InheritedTTL,
 				Prompt:       prompt,
 				OnUpdate:     onUpdate,
 			})
@@ -983,8 +1060,8 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) {
 		delete(r.activeTurns, ag.ID)
 		r.mu.Unlock()
 
-		if cand.humanReq != nil {
-			cand.humanReq.done <- humanPromptResp{out: out, err: runErr}
+		if hreq != nil {
+			hreq.done <- humanPromptResp{out: out, err: runErr}
 		}
 
 		// Critical: immediately re-run Reconcile() to catch level-triggered events arriving mid-turn!
