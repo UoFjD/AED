@@ -74,7 +74,7 @@ func parsePorcelain(out string) []string {
 			path = strings.TrimSpace(path[idx+4:])
 		}
 		path = strings.Trim(path, `"`)
-		if path != "" {
+		if path != "" && path != ".aed" && !strings.HasPrefix(path, ".aed/") {
 			files = append(files, path)
 		}
 	}
