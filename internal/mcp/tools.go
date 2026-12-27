@@ -81,12 +81,9 @@ func (s *Server) toolEmit(ctx context.Context, ag *store.Agent, raw json.RawMess
 
 func (s *Server) toolWatch(ctx context.Context, ag *store.Agent, raw json.RawMessage) (any, error) {
 	var in struct {
-		Subscribe []struct {
-			Filter string `json:"filter"`
-			Wake   bool   `json:"wake"`
-		} `json:"subscribe"`
-		Unsubscribe []string `json:"unsubscribe"`
-		MaskNonIRQ  *bool    `json:"mask_non_irq"`
+		Subscribe   []config.SubscriptionConfig `json:"subscribe"`
+		Unsubscribe []string                    `json:"unsubscribe"`
+		MaskNonIRQ  *bool                       `json:"mask_non_irq"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return nil, fmt.Errorf("[EINVAL] invalid arguments: %v", err)
@@ -103,24 +100,12 @@ func (s *Server) toolWatch(ctx context.Context, ag *store.Agent, raw json.RawMes
 		}
 	}
 
-	seqNow, _ := s.store.LatestSeq(ctx)
-	for _, sub := range in.Subscribe {
-		if err := s.store.SetSubscription(ctx, ag.ID, sub.Filter, sub.Wake, seqNow); err != nil {
-			return nil, err
-		}
+	if err := s.store.ApplyWatch(ctx, ag.ID, in.Subscribe, in.Unsubscribe, in.MaskNonIRQ); err != nil {
+		return nil, err
 	}
-	for _, f := range in.Unsubscribe {
-		if err := s.store.DeleteSubscription(ctx, ag.ID, f); err != nil {
-			return nil, err
-		}
-	}
-
 	maskVal := ag.MaskNonIRQ
 	if in.MaskNonIRQ != nil {
 		maskVal = *in.MaskNonIRQ
-		if err := s.store.UpdateAgentMask(ctx, ag.ID, maskVal); err != nil {
-			return nil, err
-		}
 		if !maskVal && s.tc != nil {
 			s.tc.TriggerReconcile()
 		}

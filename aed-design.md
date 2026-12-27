@@ -24,11 +24,11 @@
 `aed` 把每个 Agent 视为严格遵守 `ACP`（输入/轨迹采集）与 `MCP`（系统调用注入）的黑盒状态机。`aed` 绝不拼接模型底层 API 请求、不介入单轮内部的思维链与工具循环、不实现自定义上下文压缩算法，也不使用 PTY 键盘模拟。
 
 ### 公理二：异构节点总线平权（Symmetry on the Event Junction）
-系统的中心不是“中心化编排器”，而是标准 **MQTT 事件交汇处**。在总线上，一个 20 行监听构建请求并回发时序报告的 Quartus/Verilator 脚本、一个外部死锁看门狗、一个手机推送脚本，与一个顶级大模型 Agent 享有同等的事件发布与通配符订阅公民权。外部真实世界不只是被 AI 调用的被动工具，更是主动产生中断（IRQ）的平权节点。
+标准 **MQTT 事件交汇处**让构建脚本、外部看门狗、手机桥接程序与模型 Agent 都能主动发布事件、订阅通配符 Topic、参与协作。平权指节点可以按能力接入，授权依据由实例所有者决定。发布测试结果、为事件补充 Grounding TTL、替人审批和交接主控是不同的权限。
 
 ### 公理三：存在、投递与唤醒三者正交（Orthogonality of State, Delivery & Wakeup）
 - **存在（驻留内存保持热上下文）**、**投递（事件进入收件箱）**、**唤醒（消耗算力发起新一轮 ACP Turn）** 必须彻底解耦。
-- 消息层支持廉价的一对多通配符广播，但唤醒层默认克制（区分 `passive` 与 `wake`）。
+- 消息层支持廉价的一对多通配符广播，但唤醒层默认克制（区分 `passive` 与 `wake`）。长期订阅从注册后生效，开启唤醒只影响此后的事件。Inbox ACK 只确认读取，不撤销唤醒资格。需要查看更早的事件时显式查询 `aed://bus/<topic_filter>`。
 - **非升级电平等待**：Agent 等待外部条件满足时，既不保持长挂超时的工具连接，也不自动退化为向上级汇报打断主线，而是登记基于持久化序号 `seq` 的**电平谓词（Level-Triggered Predicate）**后正常结束当前 Turn，在内存里零 Token 待命。
 
 ### 公理四：控制与重数据分离，证据可跨层穿透（Bounded Control, Penetrable Evidence）
@@ -39,7 +39,8 @@
 绝不依赖 System Prompt 祈祷模型遵守纪律：
 - **无永久裸锁**：代码目录和硬件槽位的租约按 TTL 或 Turn 到期，使用单调递增的纪元号（Fencing Epoch）。主控身份是显式交接的角色租约；Turn 结束或进程异常时由内核自动回收临时租约，过期纪元的指令由内核直接拒止（`ESTALE`）。
 - **单调权限衰减**：无权限的系统调用直接从该 Agent 的 `MCP tools/list` 中隐身；动态派生子 Agent 时，子权限集与资源配额严格受限于父节点的可委派子集。
-- **有界自激（现实锚定 `TTL`）**：纯 LLM 之间的衍生事件每次唤醒强制扣减报文生命期 `TTL`；**唯有外部客观现实源（测试/编译脚本）或人类输入能注入满血 `TTL`**。`TTL` 归零时自动剥夺唤醒权，从物理上阻断自嗨死循环。
+- **特权授权**：特权效果应绑定到实例信任的接入渠道或可验证主体。MQTT Username 和 Client ID 是自报的来源标签，不能单独证明人工审批权。MVP 将同一系统用户及其准入的脚本视作同一信任域，运维者负责限制接入。
+- **有界传播（现实锚定 `TTL`）**：在没有新 TTL 注入或更高 TTL 合并的传播链上，Agent 每轮发出的衍生事件扣减一跳，归零后不能靠该事件唤醒。受信任的脚本也可能转发原消息并重置 TTL。内核不判定信息新颖性，TTL 无法单独限制总推理次数或扇出，仍须独立执行 `max_turns` 和派生配额。
 - **工作成果保全**：停止推理、预算耗尽和启动失败均不得自动删除工作目录。Worktree 用于版本隔离，同一系统用户启动的程序仍共享该用户的访问权限。
 - **先记录再执行**：每个 Wait 只能由所属 Agent 消费一次。只有持久化的 Turn 从 pending 成功转入 running 后才允许外部推理。崩溃时将 running 标为 interrupted，保留人工核查副作用的机会。
 
@@ -104,7 +105,7 @@ flowchart TB
 | **Mochi MQTT（内嵌）** | **空间与当下的连接器** | 层次化 Topic + `+`/`#` 动态扇出；Retained 实时状态面板；让外部 Makefile/Python 脚本以一行 `mosquitto_pub/sub` 零门槛平权接入。关闭自带持久化，避免双真相源。 |
 | **SQLite（WAL + FTS5）** | **时间轴与并发裁判** | 生成全局严格单调的 `events.seq`；通过单库 ACID 事务裁决 Lease `epoch`、State Slot `CAS` 版本与 Obligation 闭环；单文件完整保存事后验尸黑匣子。 |
 | **Go 常驻 Runtime** | **回合制阻抗转换与 Ring 0** | 模仿 `tmux` 按实例后台驻留，与前端 UI 生命周期解耦；把毫秒级异步事件流防抖合并为离散的 ACP Turn；在协议边界强制执行 `TTL`、权限、租约回收与 Git 坐标采样。 |
-| **`unix.sock` + SSH** | **命名空间、鉴权与跨机隧道** | 文件路径即实例寻址（零端口冲突）；利用目录权限与 `SO_PEERCRED` 实现本机零配置身份核验；跨 VM 直接利用 `ssh -R` 转发 Unix Socket，实现集群级零网卡监听端口。 |
+| **`unix.sock` + SSH** | **命名空间、鉴权与跨机隧道** | 文件路径即实例寻址（零端口冲突）；MVP 通过运行时目录权限限制本地接入，同 UID 进程共享信任边界；跨 VM 直接利用 `ssh -R` 转发 Unix Socket，实现集群级零网卡监听端口。 |
 | **Git + `worktree`** | **重数据平面与副作用隔离** | 用 7 位 Commit SHA 替代跨节点文件搬运；用独立 `git worktree` 为并发写者与投机分叉沙箱提供文件系统级地址空间隔离与一键回滚。 |
 
 ---
@@ -141,7 +142,7 @@ Topic 命名空间按权限划分为五个顶层域，内部 Agent 与外部 MQT
   - 点对点通信通道；发往 `inbox/master` 的报文由交汇处在入站时动态解析并路由给当前有效 Master。
 - **`human/#`（人机协同域）**：
   - `human/request/<req_id>` / `human/permission/<req_id>`（Retained 直至解决）：Agent 主动求助或子进程 ACP 权限审批请求。
-  - `human/reply/<req_id>`：由受信任的本地控制面提交审批答复。外部 MQTT 客户端只能接收审批通知。
+  - `human/reply/<req_id>`：MVP 仅接受可信本地控制面提交的答复，外部 MQTT 客户端可以接收通知。未来可支持具有独立可信授权的外部审批主体。
   - `human/notify/<level>`：面向人类的单向通知广播。
 - **`irq/<severity>/<source>`（高优中断域）**：
   - `irq/critical/#` 为**不可屏蔽中断（NMI）**，可穿透 Agent 的普通免打扰掩码（`mask_non_irq`），用于主干构建崩溃、死锁报警、跳数熔断或人工急停。
@@ -172,7 +173,7 @@ Topic 命名空间按权限划分为五个顶层域，内部 Agent 与外部 MQT
 ### 6.2 内核态：Runtime 内部的 5 个确定性生命周期钩子
 
 1. **`OnIngress`（统一入站脊柱，规避 Broker 递归钩子）**：内部系统调用（`aed_emit` / `aed_slot` / `aed_obligation` / `aed pub`）直接调用内核 `Ingress()` 写库定序后再通过 Mochi `InlineClient` 向外扇出；Mochi `OnPublish` 钩子仅拦截**外部** MQTT 客户端报文（跳过 `cl.Inline == true`）并送入同一个 `Ingress()` 入口。`Ingress()` 统一执行 Topic ACL $\rightarrow$ `fence_epoch` 验印 $\rightarrow$ `grounding_ttl` 扣减 $\rightarrow$ SQLite 分配全局 `seq`（高频 `sys/agent/*/state` Retained 状态心跳直接走 MQTT 内存广播，不消耗 `events.seq`）。Wire 负载保持**原始业务 JSON**（元数据放入 MQTT v5 User Properties），确保外部 `mosquitto_sub | jq` 零侵入可用。
-2. **`OnWakeEval`（电平求值与脉冲合并）**：在事件落盘、Turn 结束或定时器触发时运行。按 `seq > armed_seq` 做电平求值，尊重 `mask_non_irq` 与 `cgroup` 轮次配额，并对命中唤醒的脉冲广播实施短窗口合并（如 `500ms` Debounce），将同一批次事件聚合成单次唤醒。
+2. **`OnWakeEval`（电平求值与脉冲合并）**：在事件落盘、Turn 结束或定时器触发时运行。一次性等待按 `seq > armed_at_seq` 求值，默认回溯至本轮起点。长期订阅按各自的 `wake_since_seq` 判定，普通唤醒遵守 `mask_non_irq`。调度受轮次配额约束，对命中唤醒的脉冲广播实施短窗口合并（如 `500ms` Debounce），将同一批次事件聚合成单次唤醒。
 3. **`OnTurnStart`（内核信封注入 `do_signal` 与首轮引导）**：采样当前工作区 Git Anchor；在该 Agent 的首个唤醒轮次（`Turn #1`）自动注入一次性 `<aed-kernel-orientation>` 协议说明与角色职责；每轮固定在 `session/prompt` 头部注入 `<aed-kernel-frame>`（包含触发事件正文、名下活跃 Obligation/Lease 倒计时、剩余 `TTL` 与上下文水位告警、以及未读 `passive` 消息摘要），免除模型每轮起床先轮询收件箱的额外开销。
 4. **`OnToolCall`（系统调用拦截 `seccomp` / Capsicum）**：按调用者身份核验工具与资源路径权限；对 `aed_spawn` 强制执行权限子集裁剪与父子配额扣减；对要求干净代码的 `resolve` 核验实时 Git 工作区状态。
 5. **`OnTurnEnd / OnFault`（RAII 资源回收与静默死锁巡检）**：采集后置 Git Anchor、文件触碰记录与 Token 用量；**自动释放该 Agent 持有的所有 `scope="turn"` 租约**；广播 `sys/agent/<id>/turn_done`；最后检查全局是否陷入“零运行节点 + 存在孤儿未结 Obligation”的静默死锁。

@@ -198,3 +198,28 @@ func TestRejectRedirectedStateDirectory(t *testing.T) {
 		t.Fatal("accepted redirected state directory")
 	}
 }
+
+func TestGroundingPrincipalsOmittedVsEmpty(t *testing.T) {
+	for _, tc := range []struct{ setting, want string }{
+		{"", "ext:*"}, {`grounding_principals=[]`, ""}, {`grounding_principals=["ext:ci"]`, "ext:ci"},
+	} {
+		p := filepath.Join(t.TempDir(), "aed.toml")
+		if err := os.WriteFile(p, []byte(`[instance]
+initial_master="a"
+[presets.p]
+command="dummy"
+[agents.a]
+preset="p"
+[mqtt]
+`+tc.setting), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(cfg.MQTT.GroundingPrincipals, ","); got != tc.want {
+			t.Errorf("%q: got %q want %q", tc.setting, got, tc.want)
+		}
+	}
+}

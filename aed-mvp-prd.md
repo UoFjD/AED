@@ -37,8 +37,9 @@
 - 前端 `aed acp` 断开时，后台实例及所有 ACP 子进程**保持存活**；唯有显式执行 `aed down` 时才优雅关闭所有 ACP Session 并退出。
 
 ### 2.2 MQTT 接入鉴权与外部身份映射
-- **Unix Socket（`mqtt.sock`）**：依赖外层运行时目录 `0700` VFS 权限与 `SO_PEERCRED`，**免密直连**（保障本机一行 `mosquitto_pub --unix ...` 零配置可用）。连接身份映射为 `ext:<mqtt_username || mqtt_client_id || "local">`。
-- **TCP 监听（`tcp_listen` 非空时）**：强制校验 MQTT `Password == .aed/mqtt.token`（常量时间比较），通过后映射为 `ext:<mqtt_username || mqtt_client_id>`。
+- **Unix Socket（`mqtt.sock`）**：依赖外层运行时目录 `0700` VFS 权限，**免密直连**（保障本机一行 `mosquitto_pub --unix ...` 零配置可用）。来源标签映射为 `ext:<mqtt_username || mqtt_client_id || "local">`。
+- **TCP 监听（`tcp_listen` 非空时）**：强制校验 MQTT `Password == .aed/mqtt.token`（常量时间比较），通过后沿用 Unix Socket 的来源标签规则。共享 Token 只证明持有接入凭据。
+- **信任边界**：单用户可信 VM 中，能访问本地管理 Socket 的同 UID 程序属于同一信任域。Username 和 Client ID 均由客户端声明，标签匹配仅适合给可信脚本分类，不能单独用来授予审批权或防止其他准入客户端重置 TTL。
 - **外部客户端默认 ACL**：只允许向 `bus/#`、`inbox/#`、`irq/#` 发布。可以订阅 `#`，不能通过 MQTT 发布审批答复。
 - **单向入站脊柱（防 Mochi Hook 递归与双写）**：所有内部生产者（MCP 工具、`aed pub`、`aed acp`、内核事件）统一先调用 Go `hub.Ingress()` 完成校验与 SQLite `INSERT` 拿 `seq`，再调 Mochi `InlineClient` 向外广播（Wire 报文保持**原始 `payload_json`**，元数据写入 MQTT v5 User Properties，不包裹私有外层 JSON）；Mochi `OnPublish` 钩子遇到 `cl.Inline == true` 直接放行，仅拦截外部客户端报文送入 `hub.Ingress()`。高频状态心跳 `sys/agent/<id>/state` 仅发 MQTT Retained 报文，不写入 `events` 表、不消耗 `seq`。
 
@@ -58,7 +59,7 @@ default_lease_ttl_sec = 900      # 跨 Turn 租约最大默认秒数
 [mqtt]
 unix_socket = true               # 默认开启 $XDG_RUNTIME_DIR/.../mqtt.sock
 tcp_listen = ""                  # 默认为空（不监听网卡）；如需跨机直连可设 "127.0.0.1:18830"
-grounding_principals = ["ext:*"] # 哪些认证身份发出的事件视为“外部现实锚点”并重置 TTL
+grounding_principals = ["ext:*"] # 省略时默认匹配全部准入外部来源。显式 [] 禁用外部 TTL 补充
 
 # 允许动态 spawn 或静态引用的 Harness 白名单预设
 [presets.codex]
@@ -182,7 +183,7 @@ CREATE INDEX idx_events_topic_seq ON events(topic, seq);
 CREATE TABLE subscriptions (
     agent_id            TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
     topic_filter        TEXT NOT NULL,
-    wake                INTEGER NOT NULL DEFAULT 0, -- 0: passive, 1: wake
+    wake_since_seq      INTEGER, -- NULL 为 passive，非 NULL 表示 wake，仅匹配更大的序号，0 有效
     created_seq         INTEGER NOT NULL,
     PRIMARY KEY (agent_id, topic_filter)
 );
@@ -308,7 +309,11 @@ CREATE INDEX idx_file_touches_path ON file_touches(file_path, turn_id DESC);
   - `subscribe` (`array<{filter: string, wake: boolean}>`, optional)
   - `unsubscribe` (`array<string>`, optional)
   - `mask_non_irq` (`boolean`, optional)：设为 `true` 时，类似 POSIX `sigprocmask(SIG_BLOCK)`，除 `irq/critical/#` 外的一切 `wake` 唤醒请求（不推进 `last_wake_eval_seq`）被挂起推迟；当 Agent 主动设回 `false`（或当前 `aed_await` 超时到期自动复位 `mask_non_irq = false`）时，立即对挂起期间到达的未处理唤醒事件重跑一次 `Reconcile()`。`aed_await` 显式装填的条件不受 `mask_non_irq` 屏蔽。
-- **返回**：当前生效的订阅列表与 `mask_non_irq` 状态。
+- **返回**：当前生效的订阅列表与 `mask_non_irq` 状态。`wake` 由 `wake_since_seq IS NOT NULL` 推导。
+- **生效时间**：一次调用的订阅、取消和 Mask 变更在同一写事务提交。令 S 为该事务内已入库的最大事件序号（空库取 0）。新订阅令 `created_seq = S`，只匹配 `seq > created_seq` 的事件。Wake 另须满足 `seq > wake_since_seq`。各过滤器独立判断，结果取并集，同一事件只计一次。定向投递按 `effective_target` 独立匹配。
+- **模式变更**：首次 Wake 或 Passive 升级 Wake 时，`wake_since_seq` 取 S。升级保留此前未读消息，旧消息不会因此唤醒。降级清空唤醒边界，保留可读边界。重复注册同一模式不移动边界。取消后该过滤器不再提供可见性，重新订阅从新 S 开始。已提交的 Turn 不因退订而撤销。
+- **启动与恢复**：静态配置、Spawn 默认订阅和动态注册使用相同规则。重启时持久化记录保留，配置显式列出的过滤器按配置模式重新应用，删除配置项不自动退订。旧库升级保留 `created_seq`，旧 Wake 以原注册序号作为唤醒边界，旧 Passive 取 NULL。旧库没有历史升级时间，无法精确还原。升级会删除旧 `wake` 列，回退旧二进制前须恢复升级前的数据库备份。
+- **扫描**：订阅和事件在一致快照中读取。提交订阅唤醒前重新核对订阅和 Mask，若已改变则放弃候选并重新求值。注册、切换与 Mask 均不主动推进任何 Agent 游标，也不改写 Wait 的装填序号。
 
 ### 5.3 `aed_await`
 - **入参**：
@@ -321,10 +326,10 @@ CREATE INDEX idx_file_touches_path ON file_touches(file_path, turn_id DESC);
 
 ### 5.4 `aed_inspect`
 - **入参**：`uri` (`string`, required), `query` (`string`, optional), `since_seq` (`integer`, optional), `limit` (`integer`, default `50`, max `200`), `ack` (`boolean`, default `true` for `aed://inbox`)。
-- **双游标防重防漏规则**：`last_wake_eval_seq` 在 `OnTurnStart` 生成 `<aed-kernel-frame>` 时提交推进（配合进程异常退出时的有限次重试，避免死循环重唤醒）；已作为 `<wake-reason>` 注入过该 Agent 历史 Turn 信封的事件，在 `aed://inbox` 查询时自动排除，确保 `aed://inbox` 仅返回纯粹尚未被信封投递过的 `passive` 订阅事件（`ack=true` 时推进 `last_inbox_ack_seq`）。
+- **双游标**：`last_wake_eval_seq` 表示可安全越过的连续扫描进度。未屏蔽时，可越过已排除的连续前缀，命中的订阅事件随 Pending Turn 提交推进。Inbox 只查询 `seq > last_inbox_ack_seq` 且符合注册边界或定向投递条件的事件，排除已记入 `wake_delivered` 的记录。**Inbox ACK 不撤销 Wake 资格**，读过但未通过信封投递的 Wake 事件仍可能触发 Turn。
 - **支持的 URI 路由表**：
   - `aed://proc`：返回全队 Agent 状态、Worktree 分支/HEAD、活跃 Lease、剩余 `max_turns` 配额。
-  - `aed://inbox`：返回当前 Agent `seq > last_inbox_ack_seq` 的匹配订阅事件；`ack=true` 时推进 `last_inbox_ack_seq`。
+  - `aed://inbox`：按上述规则返回未读事件。默认 `ack=true`，只将 Inbox 游标推进至本页返回的最大序号。
   - `aed://slot` 与 `aed://slot/<key>`：列出所有槽位摘要，或读取指定槽位的完整 `version + content_json`。
   - `aed://obligation` 与 `aed://obligation/<id>`：支持 `?status=open&assignee=self` 过滤。
   - `aed://bus/<topic_filter>`：按 `since_seq` 回放历史事件流（使用 `+` / `#` 匹配）。
@@ -378,7 +383,7 @@ stateDiagram-v2
 
 ### 6.1 彻底消除“等待与到达竞态”的电平规则
 `waits` 不作为 Agent 的互斥主状态，而是附加在 Agent 上的正交装填记录：
-1. Agent 在 `Turn #5` 执行中途（时刻 $t_1$）调用 `aed_await(any_topics=["bus/build/done"])`，此时全局最新事件序号为 `seq = 200`。数据库立即写入 `armed_at_seq = 200, status = 'armed'`。
+1. Agent 在 `Turn #5` 执行中途（时刻 $t_1$）调用 `aed_await(any_topics=["bus/build/done"])`，本轮起始序号为 `seq = 200`。数据库立即写入 `armed_at_seq = 200, status = 'armed'`。
 2. 哪怕在时刻 $t_1 + 50\text{ms}$（Agent 还没把 `Turn #5` 的最后一句话说完，仍处于 `Running`），外部脚本就已经发来了 `bus/build/done`（落库为 `seq = 201`）：
    - `seq = 201` 入库触发一次 `Reconcile()`，发现目标 Agent 处于 `Running`，跳过唤醒；
    - 时刻 $t_2$，Agent 结束 `Turn #5` 变回 `Idle`，`OnTurnEnd` **必须立即再次触发 `Reconcile()`**；
@@ -405,12 +410,13 @@ stateDiagram-v2
 ```
 
 ### 6.3 现实锚定 `TTL` 扣减算法
-- 人类通过 `aed acp` / `aed pub` 发出的事件，以及匹配 `[mqtt].grounding_principals` 的外部认证客户端发出的事件：`grounding_ttl = max_grounding_ttl`（默认 `8`）。
+- 人类通过 `aed acp` / `aed pub` 发出的事件，以及已准入的外部客户端发出的、来源标签匹配 `[mqtt].grounding_principals` 的事件：`grounding_ttl = max_grounding_ttl`（默认 `8`）。显式空列表不影响人类输入。未匹配的外部消息照常落库和投递，初始 TTL 为 0。
 - 某轮 `Turn` 由事件集合 $E_{\text{trig}}$ 唤醒，则该轮继承基准值为：
   $$T_{\text{turn}} = \max_{e \in E_{\text{trig}}} (e.\text{grounding\_ttl})$$
   *（取 $\max$ 而非 $\min$ 的原因：只要合并批次里包含哪怕一条真实的外部测试结果或人类指示，本轮推理就获得了现实锚定，不应被顺带合并进来的旧闲聊事件拖死。）*
 - 该 Agent 在本轮中通过 `aed_emit` / `aed_slot` / `aed_obligation` 产生的所有事件，其 `grounding_ttl = max(0, T_turn - 1)`。
 - 当一条事件 `grounding_ttl == 0` 时：照常写入 `events` 表并可供 `passive` 读取，但**不触发任何其他 Agent 的 `wake` 订阅**，同时内核单次发出 `irq/warn/ttl_exhausted`（自身 `ttl = 0`，仅通知人类监控端，不唤醒 AI）。
+- TTL 约束连续衍生的传播深度。受信任的外部脚本若转发旧输入，也可能重新启动自主传播。内核不检测内容新颖性，独立保留每个 Agent 的 `max_turns`、子节点并发和派生预算限制。
 
 ### 6.4 静默死锁（Quiescent Deadlock）巡检算法
 每次任何 Agent 进入 `Idle` / `Fault` 且当前待派发唤醒队列为空时，若同时满足：

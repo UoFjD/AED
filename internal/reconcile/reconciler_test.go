@@ -108,10 +108,8 @@ func setupReconcilerEnv(t *testing.T, debounceMS int, agents map[string]config.A
 		}); err != nil {
 			t.Fatal(err)
 		}
-		for _, sub := range ac.Subscriptions {
-			if err := st.SetSubscription(ctx, id, sub.Filter, sub.Wake, 0); err != nil {
-				t.Fatal(err)
-			}
+		if err := st.ApplyWatch(ctx, id, ac.Subscriptions, nil, nil); err != nil {
+			t.Fatal(err)
 		}
 	}
 	if _, err := st.ForceSetMaster(ctx, "arch"); err != nil {

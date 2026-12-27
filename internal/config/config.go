@@ -44,8 +44,8 @@ type PresetConfig struct {
 }
 
 type SubscriptionConfig struct {
-	Filter string `toml:"filter"`
-	Wake   bool   `toml:"wake"`
+	Filter string `toml:"filter" json:"filter"`
+	Wake   bool   `toml:"wake" json:"wake"`
 }
 
 type AgentConfig struct {
@@ -121,7 +121,7 @@ func Load(path string) (*Config, error) {
 	} else {
 		cfg.MQTT.UnixSocket = *cfg.MQTT.UnixSocketRaw
 	}
-	if len(cfg.MQTT.GroundingPrincipals) == 0 {
+	if cfg.MQTT.GroundingPrincipals == nil {
 		cfg.MQTT.GroundingPrincipals = []string{"ext:*"}
 	}
 

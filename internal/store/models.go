@@ -53,10 +53,11 @@ type Event struct {
 }
 
 type Subscription struct {
-	AgentID     string `json:"agent_id"`
-	TopicFilter string `json:"topic_filter"`
-	Wake        bool   `json:"wake"`
-	CreatedSeq  int64  `json:"created_seq"`
+	AgentID      string `json:"agent_id"`
+	TopicFilter  string `json:"topic_filter"`
+	Wake         bool   `json:"wake"` // Derived for API compatibility.
+	WakeSinceSeq *int64 `json:"wake_since_seq"`
+	CreatedSeq   int64  `json:"created_seq"`
 }
 
 type Wait struct {
@@ -132,6 +133,7 @@ type Turn struct {
 }
 
 type WakeCommitParams struct {
+	ExpectedWatch  *WatchState
 	AgentID        string
 	TriggerSeqs    []int64
 	InheritedTTL   int

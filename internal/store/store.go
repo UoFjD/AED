@@ -34,6 +34,10 @@ func Open(dbPath string) (*Store, error) {
 		_ = wdb.Close()
 		return nil, fmt.Errorf("migrate schema: %w", err)
 	}
+	if err := migrateSubscriptions(wdb); err != nil {
+		_ = wdb.Close()
+		return nil, fmt.Errorf("migrate subscriptions: %w", err)
+	}
 	// Idempotent column migrations for databases created before P0-3 transactional turns
 	for _, stmt := range []string{
 		`ALTER TABLE turns ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'`,

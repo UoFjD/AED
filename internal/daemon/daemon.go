@@ -178,7 +178,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		} else if ac.Worktree == "isolated" {
 			wtPath = filepath.Join(d.paths.WorktreesDir, id)
 		}
-		_ = st.UpsertAgent(runCtx, store.Agent{
+		if err := st.UpsertAgent(runCtx, store.Agent{
 			ID:           id,
 			Preset:       ac.Preset,
 			Host:         ac.Host,
@@ -187,9 +187,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 			State:        "stopped",
 			Capabilities: ac.Capabilities,
 			MaxTurns:     ac.MaxTurns,
-		})
-		for _, sub := range ac.Subscriptions {
-			_ = st.SetSubscription(runCtx, id, sub.Filter, sub.Wake, 0)
+		}); err != nil {
+			return err
+		}
+		if err := st.ApplyWatch(runCtx, id, ac.Subscriptions, nil, nil); err != nil {
+			return err
 		}
 	}
 	for id, ac := range d.cfg.Agents {

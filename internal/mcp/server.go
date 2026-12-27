@@ -119,7 +119,7 @@ func baseToolDefs() []ToolDef {
 		},
 		{
 			Name:        "aed_watch",
-			Description: "Update persistent topic subscriptions (passive/wake) and toggle mask_non_irq.",
+			Description: "Watch future events and toggle mask_non_irq. Enabling wake keeps unread messages but wakes only on new events. Use aed_await for same-turn replies.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

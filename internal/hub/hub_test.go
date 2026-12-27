@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -325,4 +326,53 @@ func TestHubInboxMasterRoutingAndFencingEpoch(t *testing.T) {
 		t.Fatalf("expected valid fence epoch to succeed, got %v", err)
 	}
 	_ = filepath.Base(paths.MQTTSock)
+}
+
+func TestEmptyGroundingListStillAcceptsMQTT(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	ws := t.TempDir()
+	path := filepath.Join(ws, "aed.toml")
+	if err := os.WriteFile(path, []byte(`[instance]
+initial_master="a"
+[presets.mock]
+command="dummy"
+[agents.a]
+preset="mock"
+[mqtt]
+grounding_principals=[]
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths, err := config.ResolvePaths(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(paths.StateDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	hb, err := hub.New(cfg, st, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = hb.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer hb.Close()
+	pub, _ := dialMQTT(t, "unix", paths.MQTTSock, "ci", "ci", "")
+	defer pub.close()
+	pub.publish(t, "bus/build/done", []byte(`{}`))
+	evs, err := st.ListAllEventsSince(t.Context(), 0)
+	if err != nil || len(evs) != 1 || evs[0].GroundingTTL != 0 || evs[0].Sender != "ext:ci" {
+		t.Fatalf("external: %+v %v", evs, err)
+	}
+	human, err := hb.Ingress(t.Context(), hub.IngressRequest{Sender: "human:cli", Topic: "bus/build/done"})
+	if err != nil || human.Event.GroundingTTL != cfg.Instance.MaxGroundingTTL {
+		t.Fatalf("human: %+v %v", human, err)
+	}
 }

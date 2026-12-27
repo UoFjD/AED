@@ -218,14 +218,7 @@ func (s *Store) UpdateAgentSession(ctx context.Context, id, sessionID string) er
 }
 
 func (s *Store) UpdateAgentMask(ctx context.Context, id string, mask bool) error {
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
-	m := 0
-	if mask {
-		m = 1
-	}
-	_, err := s.wdb.ExecContext(ctx, `UPDATE agents SET mask_non_irq = ? WHERE id = ?`, m, id)
-	return err
+	return s.ApplyWatch(ctx, id, nil, nil, &mask)
 }
 
 func (s *Store) UpdateAgentCursors(ctx context.Context, id string, wakeSeq, inboxSeq *int64) error {
@@ -388,7 +381,11 @@ func (s *Store) GetEventsBySeqs(ctx context.Context, seqs []int64) ([]Event, err
 }
 
 func (s *Store) ListAllEventsSince(ctx context.Context, sinceSeq int64) ([]Event, error) {
-	rows, err := s.rdb.QueryContext(ctx,
+	return listAllEventsSince(ctx, s.rdb, sinceSeq)
+}
+
+func listAllEventsSince(ctx context.Context, q queryer, sinceSeq int64) ([]Event, error) {
+	rows, err := q.QueryContext(ctx,
 		`SELECT `+eventCols+` FROM events WHERE seq > ? ORDER BY seq ASC`, sinceSeq)
 	if err != nil {
 		return nil, err
@@ -406,7 +403,11 @@ func (s *Store) ListAllEventsSince(ctx context.Context, sinceSeq int64) ([]Event
 }
 
 func (s *Store) ListWakeDeliveredSince(ctx context.Context, agentID string, sinceSeq int64) (map[int64]bool, error) {
-	rows, err := s.rdb.QueryContext(ctx,
+	return listWakeDeliveredSince(ctx, s.rdb, agentID, sinceSeq)
+}
+
+func listWakeDeliveredSince(ctx context.Context, q queryer, agentID string, sinceSeq int64) (map[int64]bool, error) {
+	rows, err := q.QueryContext(ctx,
 		`SELECT event_seq FROM wake_delivered WHERE agent_id = ? AND event_seq > ?`, agentID, sinceSeq)
 	if err != nil {
 		return nil, err
@@ -454,23 +455,27 @@ func (s *Store) ListInboxEvents(ctx context.Context, agentID string, limit int, 
 	if limit > 200 {
 		limit = 200
 	}
-	ag, err := s.GetAgent(ctx, agentID)
+	tx, err := s.rdb.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	subs, err := s.ListSubscriptions(ctx, agentID)
+	defer tx.Rollback()
+	var ackSeq int64
+	if err = tx.QueryRowContext(ctx, `SELECT last_inbox_ack_seq FROM agents WHERE id=?`, agentID).Scan(&ackSeq); err != nil {
+		return nil, err
+	}
+	subs, err := listSubscriptions(ctx, tx, agentID)
 	if err != nil {
 		return nil, err
 	}
-
-	rows, err := s.rdb.QueryContext(ctx, `
+	rows, err := tx.QueryContext(ctx, `
 		SELECT `+eventCols+`
 		FROM events e
 		WHERE e.seq > ?
 		  AND NOT EXISTS (
 		      SELECT 1 FROM wake_delivered w WHERE w.agent_id = ? AND w.event_seq = e.seq
 		  )
-		ORDER BY e.seq ASC`, ag.LastInboxAckSeq, agentID)
+		ORDER BY e.seq ASC`, ackSeq, agentID)
 	if err != nil {
 		return nil, err
 	}
@@ -486,7 +491,7 @@ func (s *Store) ListInboxEvents(ctx context.Context, agentID string, limit int, 
 		hit := ev.EffectiveTarget == agentID
 		if !hit {
 			for _, sub := range subs {
-				if config.TopicMatch(sub.TopicFilter, ev.Topic) {
+				if ev.Seq > sub.CreatedSeq && config.TopicMatch(sub.TopicFilter, ev.Topic) {
 					hit = true
 					break
 				}
@@ -505,6 +510,12 @@ func (s *Store) ListInboxEvents(ctx context.Context, agentID string, limit int, 
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	if ack && maxSeq > 0 {
 		if err := s.UpdateAgentCursors(ctx, agentID, nil, &maxSeq); err != nil {
 			return nil, err
@@ -519,50 +530,6 @@ func (s *Store) CountUnreadInbox(ctx context.Context, agentID string) (int, erro
 		return 0, err
 	}
 	return len(evs), nil
-}
-
-// --- Subscriptions ---
-
-func (s *Store) SetSubscription(ctx context.Context, agentID, topicFilter string, wake bool, createdSeq int64) error {
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
-	w := 0
-	if wake {
-		w = 1
-	}
-	_, err := s.wdb.ExecContext(ctx, `
-		INSERT INTO subscriptions(agent_id, topic_filter, wake, created_seq)
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT(agent_id, topic_filter) DO UPDATE SET wake = excluded.wake`,
-		agentID, topicFilter, w, createdSeq)
-	return err
-}
-
-func (s *Store) DeleteSubscription(ctx context.Context, agentID, topicFilter string) error {
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
-	_, err := s.wdb.ExecContext(ctx, `DELETE FROM subscriptions WHERE agent_id = ? AND topic_filter = ?`, agentID, topicFilter)
-	return err
-}
-
-func (s *Store) ListSubscriptions(ctx context.Context, agentID string) ([]Subscription, error) {
-	rows, err := s.rdb.QueryContext(ctx,
-		`SELECT agent_id, topic_filter, wake, created_seq FROM subscriptions WHERE agent_id = ? ORDER BY topic_filter ASC`, agentID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Subscription
-	for rows.Next() {
-		var sub Subscription
-		var w int
-		if err := rows.Scan(&sub.AgentID, &sub.TopicFilter, &w, &sub.CreatedSeq); err != nil {
-			return nil, err
-		}
-		sub.Wake = w != 0
-		out = append(out, sub)
-	}
-	return out, rows.Err()
 }
 
 // --- Waits ---
@@ -1204,6 +1171,18 @@ func (s *Store) CommitWakeTurn(ctx context.Context, p WakeCommitParams) (*Turn, 
 		return nil, err
 	}
 	defer tx.Rollback()
+
+	// Changes between evaluation and commit invalidate this candidate.
+	// Leave its events and cursor untouched for the next reconciliation.
+	if p.ExpectedWatch != nil {
+		current, err := readWatch(ctx, tx, p.AgentID)
+		if err != nil {
+			return nil, err
+		}
+		if !reflect.DeepEqual(current, *p.ExpectedWatch) {
+			return nil, fmt.Errorf("[ESTALE] subscriptions or mask changed for %q", p.AgentID)
+		}
+	}
 
 	if p.WaitID != "" {
 		trigBy := p.TriggeredBy

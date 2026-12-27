@@ -46,7 +46,7 @@ CREATE INDEX IF NOT EXISTS idx_events_topic_seq ON events(topic, seq);
 CREATE TABLE IF NOT EXISTS subscriptions (
     agent_id            TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
     topic_filter        TEXT NOT NULL,
-    wake                INTEGER NOT NULL DEFAULT 0,
+    wake_since_seq      INTEGER,
     created_seq         INTEGER NOT NULL,
     PRIMARY KEY (agent_id, topic_filter)
 );

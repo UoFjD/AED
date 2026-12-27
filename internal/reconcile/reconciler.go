@@ -311,6 +311,7 @@ func (r *Reconciler) loop() {
 }
 
 type wakeCandidate struct {
+	watch       *store.WatchState
 	agent       store.Agent
 	wakeType    string
 	waitID      string
@@ -463,18 +464,11 @@ func (r *Reconciler) evaluateAgent(ctx context.Context, ag store.Agent, now int6
 	}
 
 	// Check wake subscriptions and effective_target == ag.ID
-	subs, err := r.store.ListSubscriptions(ctx, ag.ID)
-	if err != nil {
-		return nil
-	}
-	evs, err := r.store.ListAllEventsSince(ctx, ag.LastWakeEvalSeq)
+	watch, evs, delivered, err := r.store.ReadWakeScan(ctx, ag.ID, ag.LastWakeEvalSeq)
 	if err != nil || len(evs) == 0 {
 		return nil
 	}
-
-	// Exclude events already delivered in wake frames (e.g. NMI, await, or human_prompt turns)
-	delivered, _ := r.store.ListWakeDeliveredSince(ctx, ag.ID, ag.LastWakeEvalSeq)
-
+	ag.MaskNonIRQ = watch.MaskNonIRQ
 	var matched []store.Event
 	var contiguousSafeSeq int64
 	sawPendingMatch := false
@@ -499,8 +493,8 @@ func (r *Reconciler) evaluateAgent(ctx context.Context, ag store.Agent, now int6
 
 		hit := ev.EffectiveTarget == ag.ID
 		if !hit {
-			for _, sub := range subs {
-				if sub.Wake && config.TopicMatch(sub.TopicFilter, ev.Topic) {
+			for _, sub := range watch.Subscriptions {
+				if sub.WakeSinceSeq != nil && ev.Seq > *sub.WakeSinceSeq && config.TopicMatch(sub.TopicFilter, ev.Topic) {
 					hit = true
 					break
 				}
@@ -542,6 +536,7 @@ func (r *Reconciler) evaluateAgent(ctx context.Context, ag store.Agent, now int6
 	return &wakeCandidate{
 		agent:    ag,
 		wakeType: "subscription",
+		watch:    &watch,
 		events:   matched,
 		fast:     fast,
 	}
@@ -843,12 +838,16 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) {
 		WaitID:         cand.waitID,
 		TriggeredBy:    trigBy,
 		AdvanceWakeSeq: advWakeSeq,
+		ExpectedWatch:  cand.watch,
 		ResetMask:      cand.timeoutWait,
 		HumanPrompt:    humanPromptText,
 		GitStart:       gitStart,
 	})
 	if err != nil {
 		r.mu.Lock()
+		if recoveryPrev != 0 {
+			r.recoveryNotice[ag.ID] = recoveryPrev
+		}
 		delete(r.activeTurns, ag.ID)
 		r.mu.Unlock()
 		turnCancel()

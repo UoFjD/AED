@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aed-runtime/aed/internal/config"
 	"github.com/aed-runtime/aed/internal/store"
 )
 
@@ -131,13 +132,9 @@ func TestStoreDoubleCursorInboxExcludesWakeDelivered(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetSubscription(ctx, "lsu", "bus/#", false, 0); err != nil {
+	if err := st.ApplyWatch(ctx, "lsu", []config.SubscriptionConfig{{Filter: "bus/#"}, {Filter: "inbox/lsu", Wake: true}}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetSubscription(ctx, "lsu", "inbox/lsu", true, 0); err != nil {
-		t.Fatal(err)
-	}
-
 	e1, err := st.InsertEvent(ctx, store.Event{Topic: "bus/rtl/a", Sender: "ext:ci", GroundingTTL: 8, PayloadJSON: `{"v":1}`})
 	if err != nil {
 		t.Fatal(err)

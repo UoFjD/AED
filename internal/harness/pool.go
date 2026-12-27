@@ -148,10 +148,8 @@ func (p *Pool) StartAgent(ctx context.Context, agentID string) error {
 	}); err != nil {
 		return err
 	}
-	for _, sub := range ac.Subscriptions {
-		if err := p.store.SetSubscription(ctx, agentID, sub.Filter, sub.Wake, 0); err != nil {
-			return err
-		}
+	if err := p.store.ApplyWatch(ctx, agentID, ac.Subscriptions, nil, nil); err != nil {
+		return err
 	}
 
 	_, err := p.bootProcess(ctx, agentID, ac, preset, wtPath, existingSessionID, "", 0, existingTurnsUsed > 0)
@@ -782,9 +780,12 @@ func (p *Pool) Spawn(ctx context.Context, parentID string, req mcp.SpawnRequest)
 	}); err != nil {
 		return nil, err
 	}
-	_ = p.store.SetSubscription(ctx, req.Name, "inbox/"+req.Name, true, 0)
-	_ = p.store.SetSubscription(ctx, req.Name, "irq/critical/#", true, 0)
-
+	if err := p.store.ApplyWatch(ctx, req.Name, []config.SubscriptionConfig{
+		{Filter: "inbox/" + req.Name, Wake: true}, {Filter: "irq/critical/#", Wake: true},
+	}, nil, nil); err != nil {
+		_ = p.store.UpdateAgentState(ctx, req.Name, "stopped")
+		return nil, err
+	}
 	forkedOK, err := p.bootProcess(ctx, req.Name, childAC, preset, wtPath, "", forkFromSession, 0, false)
 	if err != nil {
 		_ = p.store.UpdateAgentState(ctx, req.Name, "stopped")
