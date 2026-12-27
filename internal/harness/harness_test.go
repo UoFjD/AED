@@ -48,6 +48,8 @@ func main() {
 	agent := fs.String("agent", "", "")
 	token := fs.String("token", "", "")
 	_ = fs.Parse(os.Args[2:])
+	tok := *token
+	if tok == "" { tok = os.Getenv("AED_MCP_TOKEN") }
 	conn, err := net.Dial("unix", *sock)
 	if err != nil { fmt.Fprintln(os.Stderr, err); os.Exit(1) }
 	defer conn.Close()
@@ -56,7 +58,7 @@ func main() {
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for in.Scan() {
-		env, _ := json.Marshal(map[string]any{"agent": *agent, "token": *token, "raw": json.RawMessage(in.Bytes())})
+		env, _ := json.Marshal(map[string]any{"agent": *agent, "token": tok, "raw": json.RawMessage(in.Bytes())})
 		_, _ = conn.Write(append(env, '\n'))
 		if r.Scan() {
 			_, _ = os.Stdout.Write(append(r.Bytes(), '\n'))

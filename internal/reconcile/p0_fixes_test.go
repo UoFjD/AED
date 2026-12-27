@@ -61,6 +61,92 @@ func TestP02ReorientationAndP03PendingTurnCrashReplay(t *testing.T) {
 		t.Fatalf("restarted/recovered agent turn > 1 missing orientation or recovery-notice:\n%s", prompt)
 	}
 }
+
+// Multi-obligation aed_await AND-barrier: resolving the first obligation (with effective_target=issuer)
+// must NOT wake the awaiting agent early; only when ALL awaited obligations reach terminal state should it wake once.
+func TestMultiObligationAwaitDoesNotWakePrematurelyOnFirstResolve(t *testing.T) {
+	agents := map[string]config.AgentConfig{
+		"arch": {
+			Subscriptions: []config.SubscriptionConfig{
+				{Filter: "inbox/master", Wake: true},
+				{Filter: "inbox/arch", Wake: true},
+			},
+		},
+		"coder":  {},
+		"tester": {},
+	}
+	st, hb, rec, runner := setupReconcilerEnv(t, 50, agents)
+	ctx := context.Background()
+
+	// Open two obligations from arch -> coder & tester
+	for _, o := range []store.Obligation{
+		{ID: "obl_1", Issuer: "arch", Assignee: "coder", Title: "code", SpecJSON: `{}`, Status: "open", CreatedSeq: 1, UpdatedSeq: 1},
+		{ID: "obl_2", Issuer: "arch", Assignee: "tester", Title: "test", SpecJSON: `{}`, Status: "open", CreatedSeq: 2, UpdatedSeq: 2},
+	} {
+		if err := st.OpenObligation(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Arch arms aed_await(obligations=[obl_1, obl_2])
+	if err := st.CreateWait(ctx, store.Wait{
+		ID:            "w_both",
+		AgentID:       "arch",
+		ArmedAtSeq:    0,
+		ObligationIDs: []string{"obl_1", "obl_2"},
+		Status:        "armed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Coder resolves obl_1 -> emits sys/obligation/obl_1 with effective_target="arch"
+	if _, err := st.TransitionObligation(ctx, "obl_1", "resolved", `{"ok":true}`, nil, 3); err != nil {
+		t.Fatal(err)
+	}
+	ttl6 := 6
+	if _, err := hb.Ingress(ctx, hub.IngressRequest{
+		Topic:           "sys/obligation/obl_1",
+		EffectiveTarget: "arch",
+		Sender:          "agent:coder",
+		GroundingTTL:    &ttl6,
+		PayloadJSON:     `{"id":"obl_1","status":"resolved"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait past fast debounce: arch MUST remain asleep (0 turns)!
+	time.Sleep(250 * time.Millisecond)
+	if got := runner.turnCount("arch"); got != 0 {
+		t.Fatalf("arch woke prematurely after only 1 of 2 awaited obligations resolved (turns=%d)", got)
+	}
+
+	// Now tester resolves obl_2 -> arch MUST wake ONCE via await_triggered with BOTH events!
+	if _, err := st.TransitionObligation(ctx, "obl_2", "resolved", `{"ok":true}`, nil, 4); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hb.Ingress(ctx, hub.IngressRequest{
+		Topic:           "sys/obligation/obl_2",
+		EffectiveTarget: "arch",
+		Sender:          "agent:tester",
+		GroundingTTL:    &ttl6,
+		PayloadJSON:     `{"id":"obl_2","status":"resolved"}`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec.TriggerReconcile()
+
+	waitFor(t, 2*time.Second, "arch wake after both obligations resolved", func() bool {
+		return runner.turnCount("arch") == 1
+	})
+	time.Sleep(150 * time.Millisecond)
+	if got := runner.turnCount("arch"); got != 1 {
+		t.Fatalf("expected exactly 1 coalesced await_triggered turn, got %d", got)
+	}
+	prompt := runner.inputsFor("arch")[0].Prompt
+	if !strings.Contains(prompt, `type="await_triggered"`) || !strings.Contains(prompt, "obl_1") || !strings.Contains(prompt, "obl_2") {
+		t.Fatalf("expected both obl_1 and obl_2 in await_triggered frame:\n%s", prompt)
+	}
+}
 func TestWaitAndDispatchSingleUse(t *testing.T) {
 	s, _, r, _ := setupReconcilerEnv(t, 20, map[string]config.AgentConfig{"arch": {}})
 	c := context.Background()

@@ -474,14 +474,18 @@ func cmdResume(args []string) error {
 
 func cmdMCPStdio(args []string) error {
 	fs := flag.NewFlagSet("mcp-stdio", flag.ContinueOnError)
-	sock := fs.String("sock", "", "path to daemon run.sock")
+	sock := fs.String("sock", "", "path to daemon mcp.sock")
 	agent := fs.String("agent", "", "agent id")
-	token := fs.String("token", "", "ephemeral agent token")
+	token := fs.String("token", "", "ephemeral agent token (or set AED_MCP_TOKEN)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *sock == "" || *agent == "" || *token == "" {
-		return fmt.Errorf("usage: aed mcp-stdio --sock <sock> --agent <id> --token <token>")
+	tok := *token
+	if tok == "" {
+		tok = os.Getenv("AED_MCP_TOKEN")
+	}
+	if *sock == "" || *agent == "" || tok == "" {
+		return fmt.Errorf("usage: aed mcp-stdio --sock <sock> --agent <id> [--token <token> | AED_MCP_TOKEN]")
 	}
 	cl, err := daemon.Dial(*sock)
 	if err != nil {
@@ -497,7 +501,7 @@ func cmdMCPStdio(args []string) error {
 		if len(line) == 0 {
 			continue
 		}
-		resp, err := cl.MCPRPC(ctx, *agent, *token, json.RawMessage(line))
+		resp, err := cl.MCPRPC(ctx, *agent, tok, json.RawMessage(line))
 		if err != nil {
 			// Return JSON-RPC error frame cleanly
 			errFrame, _ := json.Marshal(map[string]any{

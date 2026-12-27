@@ -443,6 +443,8 @@ func (r *Reconciler) reconcileOnce() {
 
 func (r *Reconciler) evaluateAgent(ctx context.Context, ag store.Agent, now int64) *wakeCandidate {
 	// Check armed waits first (not masked by mask_non_irq)
+	var awaitedOblTopics map[string]bool
+	var awaitedSinceSeq int64
 	waits, err := r.store.ListArmedWaits(ctx, ag.ID)
 	if err == nil && len(waits) > 0 {
 		w := waits[0]
@@ -459,6 +461,15 @@ func (r *Reconciler) evaluateAgent(ctx context.Context, ag store.Agent, now int6
 				events:      evs,
 				fast:        true,
 				timeoutWait: timedOut,
+			}
+		}
+		// While an armed wait is explicitly waiting on a set of obligations (AND barrier),
+		// suppress premature wakeups from partial single-obligation resolutions on those IDs.
+		if len(w.ObligationIDs) > 0 {
+			awaitedOblTopics = make(map[string]bool, len(w.ObligationIDs))
+			awaitedSinceSeq = w.ArmedAtSeq
+			for _, oid := range w.ObligationIDs {
+				awaitedOblTopics["sys/obligation/"+oid] = true
 			}
 		}
 	}
@@ -488,6 +499,11 @@ func (r *Reconciler) evaluateAgent(ctx context.Context, ag store.Agent, now int6
 		}
 		isNMI := config.TopicMatch("irq/critical/#", ev.Topic)
 		if ag.MaskNonIRQ && !isNMI {
+			continue
+		}
+		if awaitedOblTopics != nil && ev.Seq > awaitedSinceSeq && awaitedOblTopics[ev.Topic] {
+			// Hold back partial obligation resolution until the armed multi-obligation AND barrier completes.
+			sawPendingMatch = true
 			continue
 		}
 

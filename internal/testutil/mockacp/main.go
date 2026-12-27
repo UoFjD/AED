@@ -153,6 +153,10 @@ func (m *mockAgent) startStdioMCP(servers []struct {
 	ServerID string   `json:"serverId"`
 	Command  string   `json:"command"`
 	Args     []string `json:"args"`
+	Env      []struct {
+		Name  string `json:"name"`
+		Value string `json:"value"`
+	} `json:"env"`
 }) {
 	for _, srv := range servers {
 		if srv.Name != "aed" {
@@ -175,6 +179,13 @@ func (m *mockAgent) startStdioMCP(servers []struct {
 		}
 		if srv.Command != "" {
 			cmd := exec.Command(srv.Command, srv.Args...)
+			if len(srv.Env) > 0 {
+				env := append([]string(nil), os.Environ()...)
+				for _, e := range srv.Env {
+					env = append(env, e.Name+"="+e.Value)
+				}
+				cmd.Env = env
+			}
 			in, err := cmd.StdinPipe()
 			if err != nil {
 				return
@@ -418,6 +429,10 @@ func main() {
 						ServerID string   `json:"serverId"`
 						Command  string   `json:"command"`
 						Args     []string `json:"args"`
+						Env      []struct {
+							Name  string `json:"name"`
+							Value string `json:"value"`
+						} `json:"env"`
 					} `json:"mcpServers"`
 				}
 				_ = json.Unmarshal(req.Params, &p)

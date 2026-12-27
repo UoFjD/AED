@@ -303,8 +303,8 @@ func (p *Pool) bootProcess(
 			{
 				"name":    "aed",
 				"command": aedBin,
-				"args":    []string{"mcp-stdio", "--sock", sockForMCP, "--agent", agentID, "--token", tok},
-				"env":     []any{},
+				"args":    []string{"mcp-stdio", "--sock", sockForMCP, "--agent", agentID},
+				"env":     []map[string]string{{"name": "AED_MCP_TOKEN", "value": tok}},
 			},
 		}
 	}

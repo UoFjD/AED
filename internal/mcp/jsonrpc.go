@@ -40,7 +40,22 @@ func (s *Server) HandleACPMCPMethod(ctx context.Context, agentID, method string,
 	return ACPMCPCarrier{Result: res}
 }
 
+func isMCP2026(params json.RawMessage) bool {
+	if len(params) == 0 {
+		return false
+	}
+	var env struct {
+		Meta map[string]any `json:"_meta"`
+	}
+	if err := json.Unmarshal(params, &env); err != nil || env.Meta == nil {
+		return false
+	}
+	pv, _ := env.Meta["io.modelcontextprotocol/protocolVersion"].(string)
+	return pv >= "2026-07-28"
+}
+
 func (s *Server) dispatchMethod(ctx context.Context, agentID, method string, params json.RawMessage) (any, *RPCError) {
+	v2026 := isMCP2026(params)
 	switch method {
 	case "server/discover":
 		// MCP 2026-07-28 stateless discovery used by MCP-over-ACP adapters (e.g. claude-agent-acp)
@@ -77,12 +92,21 @@ func (s *Server) dispatchMethod(ctx context.Context, agentID, method string, par
 		}, nil
 
 	case "ping":
+		if v2026 {
+			return map[string]any{"resultType": "complete"}, nil
+		}
 		return map[string]any{}, nil
 
 	case "tools/list":
-		return map[string]any{
+		res := map[string]any{
 			"tools": s.ListTools(agentID),
-		}, nil
+		}
+		if v2026 {
+			res["resultType"] = "complete"
+			res["ttlMs"] = 0
+			res["cacheScope"] = "private"
+		}
+		return res, nil
 
 	case "tools/call":
 		var p struct {
@@ -94,20 +118,28 @@ func (s *Server) dispatchMethod(ctx context.Context, agentID, method string, par
 		}
 		res, err := s.CallTool(ctx, agentID, p.Name, p.Arguments)
 		if err != nil {
-			return map[string]any{
+			out := map[string]any{
 				"isError": true,
 				"content": []map[string]any{
 					{"type": "text", "text": err.Error()},
 				},
-			}, nil
+			}
+			if v2026 {
+				out["resultType"] = "complete"
+			}
+			return out, nil
 		}
 		textBytes, _ := json.Marshal(res)
-		return map[string]any{
+		out := map[string]any{
 			"isError": false,
 			"content": []map[string]any{
 				{"type": "text", "text": string(textBytes)},
 			},
-		}, nil
+		}
+		if v2026 {
+			out["resultType"] = "complete"
+		}
+		return out, nil
 
 	default:
 		return nil, &RPCError{Code: -32601, Message: fmt.Sprintf("method %q not found", method)}
