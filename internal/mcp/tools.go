@@ -353,8 +353,16 @@ func (s *Server) toolObligation(ctx context.Context, ag *store.Agent, raw json.R
 	var newStatus string
 	var resolvedGit *store.GitAnchor
 	var resStr string
-	if len(in.Result) > 0 {
-		resStr = string(in.Result)
+	if trimmed := strings.TrimSpace(string(in.Result)); trimmed != "" && trimmed != "null" {
+		var plain string
+		if err := json.Unmarshal(in.Result, &plain); err == nil {
+			if strings.TrimSpace(plain) != "" {
+				b, _ := json.Marshal(map[string]any{"summary": plain})
+				resStr = string(b)
+			}
+		} else {
+			resStr = trimmed
+		}
 	}
 
 	switch in.Action {

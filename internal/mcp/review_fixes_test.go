@@ -91,3 +91,39 @@ func TestMCPReviewSecurityAndInvariantFixes(t *testing.T) {
 	}
 	_ = json.Marshal
 }
+
+func TestObligationResolveNormalizesPlainStringResult(t *testing.T) {
+	srv, st, _, _, _, _ := setupMCP(t)
+	ctx := context.Background()
+
+	opened, err := callJSON(t, srv, "arch", "aed_obligation", map[string]any{
+		"action":   "open",
+		"assignee": "worker",
+		"title":    "write widget",
+		"spec":     map[string]any{"file": "widget.go"},
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	oid := opened.(map[string]any)["id"].(string)
+
+	if _, err := callJSON(t, srv, "worker", "aed_obligation", map[string]any{
+		"action": "resolve",
+		"id":     oid,
+		"result": "implemented widget.go cleanly",
+	}); err != nil {
+		t.Fatalf("resolve with plain string result failed: %v", err)
+	}
+
+	obl, err := st.GetObligation(ctx, oid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(obl.ResultJSON), &got); err != nil {
+		t.Fatalf("expected normalized JSON object in result_json, got %q (%v)", obl.ResultJSON, err)
+	}
+	if got["summary"] != "implemented widget.go cleanly" {
+		t.Fatalf("unexpected normalized result: %+v", got)
+	}
+}

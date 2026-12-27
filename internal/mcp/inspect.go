@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -215,7 +216,8 @@ func (s *Server) toolInspect(ctx context.Context, ag *store.Agent, raw json.RawM
 		if rest == "" {
 			return nil, fmt.Errorf("[EINVAL] files URI requires relative path")
 		}
-		touches, err := s.store.QueryFileTouches(ctx, rest, in.Limit)
+		cleanPath := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(rest)), "./")
+		touches, err := s.store.QueryFileTouches(ctx, cleanPath, in.Limit)
 		if err != nil {
 			return nil, err
 		}

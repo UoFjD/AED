@@ -261,3 +261,26 @@ func TestWatchKeepsOtherMaskedBacklog(t *testing.T) {
 	f.inbox(false, queued)
 	f.scan(queued)
 }
+
+func TestRenderKernelFrameOrientationIncludesSyscallHints(t *testing.T) {
+	out := renderKernelFrame(frameData{
+		Agent:      store.Agent{ID: "worker", WorktreePath: "/repo/.aed/worktrees/worker", MaxTurns: 8},
+		TurnNumber: 1,
+		SeqNow:     1,
+		MaxTTL:     8,
+	})
+	for _, want := range []string{"git commit anchor", "since_seq", "tools.aed.*"} {
+		if !slices.Contains([]bool{true}, containsSubstr(out, want)) {
+			t.Fatalf("orientation missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func containsSubstr(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}

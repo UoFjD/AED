@@ -537,26 +537,11 @@ func (p *Pool) RunTurn(ctx context.Context, in reconcile.TurnInput) (*reconcile.
 		p.mu.RUnlock()
 	}
 
-	var textBuf strings.Builder
-	var itemSeq atomic.Int32
-	itemSeq.Store(2)
-	seenTouches := make(map[string]bool)
-	var touchMu sync.Mutex
-
-	recordTouch := func(path, op string) {
-		if path == "" {
-			return
-		}
-		key := op + ":" + path
-		touchMu.Lock()
-		if seenTouches[key] {
-			touchMu.Unlock()
-			return
-		}
-		seenTouches[key] = true
-		touchMu.Unlock()
-		_ = p.store.RecordFileTouch(context.Background(), in.TurnID, in.AgentID, path, op)
+	agHost := "local"
+	if ac, ok := p.cfg.Agents[in.AgentID]; ok && ac.Host != "" {
+		agHost = ac.Host
 	}
+	rec := newTurnRecorder(p.store, in.TurnID, in.AgentID, agHost, proc.worktreePath)
 
 	proc.client.setUpdateHandler(func(raw json.RawMessage) {
 		if in.OnUpdate != nil {
@@ -565,72 +550,7 @@ func (p *Pool) RunTurn(ctx context.Context, in reconcile.TurnInput) (*reconcile.
 				in.OnUpdate(decoded)
 			}
 		}
-
-		var env struct {
-			Update map[string]any `json:"update"`
-		}
-		if err := json.Unmarshal(raw, &env); err != nil || env.Update == nil {
-			return
-		}
-		kind, _ := env.Update["sessionUpdate"].(string)
-		seq := int(itemSeq.Add(1))
-		switch kind {
-		case "agent_message_chunk":
-			if content, ok := env.Update["content"].(map[string]any); ok {
-				if txt, _ := content["text"].(string); txt != "" {
-					textBuf.WriteString(txt)
-				}
-			}
-		case "agent_thought_chunk":
-			if content, ok := env.Update["content"].(map[string]any); ok {
-				if txt, _ := content["text"].(string); txt != "" {
-					_, _ = p.store.AppendTranscript(context.Background(), store.TranscriptItem{
-						TurnID: in.TurnID, AgentID: in.AgentID, ItemSeq: seq, Kind: "thought", ContentText: txt, RawJSON: string(raw),
-					})
-				}
-			}
-		case "tool_call", "tool_call_update":
-			title, _ := env.Update["title"].(string)
-			tcKind, _ := env.Update["kind"].(string)
-			var contentText strings.Builder
-			if arr, ok := env.Update["content"].([]any); ok {
-				for _, el := range arr {
-					if m, ok := el.(map[string]any); ok {
-						if txt, _ := m["text"].(string); txt != "" {
-							contentText.WriteString(txt)
-						}
-					}
-				}
-			}
-			if locs, ok := env.Update["locations"].([]any); ok {
-				op := "edit"
-				if tcKind == "read" {
-					op = "read"
-				}
-				for _, l := range locs {
-					if lm, ok := l.(map[string]any); ok {
-						if lp, _ := lm["path"].(string); lp != "" {
-							recordTouch(lp, op)
-						}
-					}
-				}
-			}
-			itemKind := "tool_call"
-			if kind == "tool_call_update" || contentText.Len() > 0 {
-				itemKind = "tool_result"
-			}
-			body := contentText.String()
-			if body == "" {
-				body = title
-			}
-			_, _ = p.store.AppendTranscript(context.Background(), store.TranscriptItem{
-				TurnID: in.TurnID, AgentID: in.AgentID, ItemSeq: seq, Kind: itemKind, ToolName: title, ContentText: body, RawJSON: string(raw),
-			})
-		case "plan":
-			_, _ = p.store.AppendTranscript(context.Background(), store.TranscriptItem{
-				TurnID: in.TurnID, AgentID: in.AgentID, ItemSeq: seq, Kind: "plan", ContentText: string(raw), RawJSON: string(raw),
-			})
-		}
+		rec.HandleUpdate(raw)
 	})
 	defer proc.client.setUpdateHandler(nil)
 
@@ -640,29 +560,12 @@ func (p *Pool) RunTurn(ctx context.Context, in reconcile.TurnInput) (*reconcile.
 			{"type": "text", "text": in.Prompt},
 		},
 	})
+	rec.Flush()
 	if err != nil {
 		return nil, err
 	}
 
-	var parsed struct {
-		StopReason string `json:"stopReason"`
-		Usage      struct {
-			InputTokens  int `json:"inputTokens"`
-			CachedTokens int `json:"cachedTokens"`
-			OutputTokens int `json:"outputTokens"`
-		} `json:"usage"`
-	}
-	_ = json.Unmarshal(res, &parsed)
-
-	if textBuf.Len() > 0 {
-		_, _ = p.store.AppendTranscript(context.Background(), store.TranscriptItem{
-			TurnID:      in.TurnID,
-			AgentID:     in.AgentID,
-			ItemSeq:     int(itemSeq.Add(1)),
-			Kind:        "agent_text",
-			ContentText: textBuf.String(),
-		})
-	}
+	parsed := parsePromptResult(res)
 
 	// Combine git dirty files into file_touches (PRD §7.1)
 	if ag, err := p.store.GetAgent(context.Background(), in.AgentID); err == nil {
@@ -672,7 +575,7 @@ func (p *Pool) RunTurn(ctx context.Context, in reconcile.TurnInput) (*reconcile.
 		}
 		if dirty, err := gitutil.DirtyFiles(context.Background(), ag.Host, ag.WorktreePath, sshArgs); err == nil {
 			for _, f := range dirty {
-				recordTouch(f, "git_dirty")
+				rec.RecordTouch(f, "git_dirty")
 			}
 		}
 	}
@@ -688,10 +591,10 @@ func (p *Pool) RunTurn(ctx context.Context, in reconcile.TurnInput) (*reconcile.
 		TurnID:       in.TurnID,
 		AgentID:      in.AgentID,
 		StopReason:   parsed.StopReason,
-		AgentText:    textBuf.String(),
-		InputTokens:  parsed.Usage.InputTokens,
-		CachedTokens: parsed.Usage.CachedTokens,
-		OutputTokens: parsed.Usage.OutputTokens,
+		AgentText:    rec.AgentText(),
+		InputTokens:  parsed.InputTokens,
+		CachedTokens: parsed.CachedTokens,
+		OutputTokens: parsed.OutputTokens,
 	}, nil
 }
 

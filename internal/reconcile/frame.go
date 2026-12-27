@@ -37,8 +37,9 @@ func renderKernelFrame(d frameData) string {
 		}
 		b.WriteString("Capabilities: " + strings.Join(d.Agent.Capabilities, ", ") + "\n")
 		b.WriteString("Kernel rules:\n")
-		b.WriteString("- Never poll with shell sleep loops. Call aed_await(...) and finish your turn cleanly; the kernel will wake you when predicates hold.\n")
-		b.WriteString("- Before resolving an obligation with require_clean_git=true, git add & git commit all changes in your worktree.\n")
+		b.WriteString("- AED MCP tools (aed_slot, aed_obligation, aed_await, aed_emit, aed_inspect, aed_watch, aed_lease) may be exposed directly or under your client's MCP namespace (e.g. tools.aed.*).\n")
+		b.WriteString("- Never poll with shell sleep loops. Call aed_await(...) and finish your turn cleanly; the kernel will wake you when predicates hold. Pass since_seq=<seq> (from aed_emit) to avoid matching earlier events in the same turn.\n")
+		b.WriteString("- Before resolving an obligation with require_clean_git=true, git add & git commit all changes in your worktree. aed_obligation(action=\"resolve\", id=..., result={\"summary\":\"...\"}) automatically records the git commit anchor (branch + HEAD SHA).\n")
 		b.WriteString("- Use aed_inspect('aed://...') for shared slots, obligations, inbox history, file touches, and peer transcripts.\n")
 		b.WriteString("</aed-kernel-orientation>\n\n")
 	}
