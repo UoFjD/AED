@@ -258,20 +258,21 @@ func (s *Store) InsertEvent(ctx context.Context, e Event) (*Event, error) {
 	return s.InsertFencedEvent(ctx, e, "", "")
 }
 
-// InsertFencedEvent validates the lease in the same SQLite statement as the append.
-func (s *Store) InsertFencedEvent(ctx context.Context, e Event, resource, caller string) (*Event, error) {
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func insertFencedEvent(ctx context.Context, ex sqlExecer, e Event, resource, caller string) (*Event, error) {
 	if (resource != "") != (e.FenceEpoch != nil) || (resource != "" && caller == "") {
 		return nil, fmt.Errorf("[EINVAL] incomplete fence")
 	}
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
 	if e.CreatedAt == 0 {
 		e.CreatedAt = nowMS()
 	}
 	if e.PayloadJSON == "" {
 		e.PayloadJSON = "{}"
 	}
-	res, err := s.wdb.ExecContext(ctx, `
+	res, err := ex.ExecContext(ctx, `
 		INSERT INTO events(
 			topic, effective_target, sender, causation_turn_id, causation_seq,
 			grounding_ttl, fence_epoch, reply_to, git_anchor_json, payload_json, created_at
@@ -299,6 +300,42 @@ func (s *Store) InsertFencedEvent(ctx context.Context, e Event, resource, caller
 	}
 	e.Seq = seq
 	return &e, nil
+}
+
+// InsertFencedEvent validates the lease in the same SQLite statement as the append.
+func (s *Store) InsertFencedEvent(ctx context.Context, e Event, resource, caller string) (*Event, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return insertFencedEvent(ctx, s.wdb, e, resource, caller)
+}
+
+// InsertFencedEventAndCreateWait atomically appends the event and replaces the
+// agent's armed wait in a single transaction. When armedAtOverride is nil the
+// wait anchors at the emitted event's sequence.
+func (s *Store) InsertFencedEventAndCreateWait(ctx context.Context, e Event, resource, caller string, w Wait, armedAtOverride *int64) (*Event, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	ev, err := insertFencedEvent(ctx, tx, e, resource, caller)
+	if err != nil {
+		return nil, err
+	}
+	if armedAtOverride != nil {
+		w.ArmedAtSeq = *armedAtOverride
+	} else {
+		w.ArmedAtSeq = ev.Seq
+	}
+	if err := createWait(ctx, tx, w); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return ev, nil
 }
 
 func scanEvent(sc interface{ Scan(...any) error }) (Event, error) {
@@ -534,9 +571,7 @@ func (s *Store) CountUnreadInbox(ctx context.Context, agentID string) (int, erro
 
 // --- Waits ---
 
-func (s *Store) CreateWait(ctx context.Context, w Wait) error {
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
+func createWait(ctx context.Context, ex sqlExecer, w Wait) error {
 	if w.CreatedAt == 0 {
 		w.CreatedAt = nowMS()
 	}
@@ -546,22 +581,28 @@ func (s *Store) CreateWait(ctx context.Context, w Wait) error {
 	anyJSON, _ := json.Marshal(w.AnyFilters)
 	allJSON, _ := json.Marshal(w.AllFilters)
 	oblJSON, _ := json.Marshal(w.ObligationIDs)
-	tx, err := s.wdb.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	// Calling aed_await overwrites any prior armed wait for the same agent.
-	if _, err := tx.ExecContext(ctx, `UPDATE waits SET status = 'cancelled' WHERE agent_id = ? AND status = 'armed'`, w.AgentID); err != nil {
+	if _, err := ex.ExecContext(ctx, `UPDATE waits SET status = 'cancelled' WHERE agent_id = ? AND status = 'armed'`, w.AgentID); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `
+	_, err := ex.ExecContext(ctx, `
 		INSERT INTO waits(id, agent_id, armed_at_seq, armed_ttl, any_filters_json, all_filters_json, obligation_ids_json, deadline_ms, status, triggered_by_json, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		w.ID, w.AgentID, w.ArmedAtSeq, w.ArmedTTL, string(anyJSON), string(allJSON), string(oblJSON),
 		nullInt64(w.DeadlineMS), w.Status, nullStr(w.TriggeredBy), w.CreatedAt,
 	)
+	return err
+}
+
+func (s *Store) CreateWait(ctx context.Context, w Wait) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	tx, err := s.wdb.BeginTx(ctx, nil)
 	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := createWait(ctx, tx, w); err != nil {
 		return err
 	}
 	return tx.Commit()

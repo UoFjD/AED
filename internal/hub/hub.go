@@ -206,9 +206,9 @@ func (h *Hub) Ingress(ctx context.Context, req IngressRequest) (*IngressResult, 
 	return h.ingressInternal(ctx, req, false)
 }
 
-func (h *Hub) ingressInternal(ctx context.Context, req IngressRequest, skipOriginalBrokerBroadcast bool) (*IngressResult, error) {
+func (h *Hub) prepareIngress(ctx context.Context, req IngressRequest) (store.Event, string, error) {
 	if req.Topic == "" {
-		return nil, fmt.Errorf("[EINVAL] topic is required")
+		return store.Event{}, "", fmt.Errorf("[EINVAL] topic is required")
 	}
 
 	// Grounding TTL calculation
@@ -242,7 +242,7 @@ func (h *Hub) ingressInternal(ctx context.Context, req IngressRequest, skipOrigi
 		payloadJSON = "{}"
 	}
 
-	ev, err := h.store.InsertFencedEvent(ctx, store.Event{
+	return store.Event{
 		Topic:           req.Topic,
 		EffectiveTarget: effectiveTarget,
 		Sender:          req.Sender,
@@ -253,11 +253,10 @@ func (h *Hub) ingressInternal(ctx context.Context, req IngressRequest, skipOrigi
 		ReplyTo:         req.ReplyTo,
 		GitAnchor:       req.GitAnchor,
 		PayloadJSON:     payloadJSON,
-	}, req.FenceResource, req.CallerAgentID)
-	if err != nil {
-		return nil, fmt.Errorf("persist event: %w", err)
-	}
+	}, forwardMasterTopic, nil
+}
 
+func (h *Hub) finishIngress(ev store.Event, req IngressRequest, forwardMasterTopic string, skipOriginalBrokerBroadcast bool) {
 	wire := req.RawWire
 	if len(wire) == 0 {
 		wire = []byte(ev.PayloadJSON)
@@ -278,8 +277,35 @@ func (h *Hub) ingressInternal(ctx context.Context, req IngressRequest, skipOrigi
 		_ = h.inject(forwardMasterTopic, wire, false, userProps)
 	}
 
-	h.notify(*ev)
-	return &IngressResult{Event: *ev}, nil
+	h.notify(ev)
+}
+
+func (h *Hub) ingressInternal(ctx context.Context, req IngressRequest, skipOriginalBrokerBroadcast bool) (*IngressResult, error) {
+	ev, forwardMasterTopic, err := h.prepareIngress(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	inserted, err := h.store.InsertFencedEvent(ctx, ev, req.FenceResource, req.CallerAgentID)
+	if err != nil {
+		return nil, fmt.Errorf("persist event: %w", err)
+	}
+	h.finishIngress(*inserted, req, forwardMasterTopic, skipOriginalBrokerBroadcast)
+	return &IngressResult{Event: *inserted}, nil
+}
+
+// IngressAndArmWait atomically persists the event and replacement wait in one
+// SQLite transaction, broadcasting and notifying only after commit.
+func (h *Hub) IngressAndArmWait(ctx context.Context, req IngressRequest, w store.Wait, armedAtOverride *int64) (*IngressResult, error) {
+	ev, forwardMasterTopic, err := h.prepareIngress(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	inserted, err := h.store.InsertFencedEventAndCreateWait(ctx, ev, req.FenceResource, req.CallerAgentID, w, armedAtOverride)
+	if err != nil {
+		return nil, fmt.Errorf("persist event and wait: %w", err)
+	}
+	h.finishIngress(*inserted, req, forwardMasterTopic, false)
+	return &IngressResult{Event: *inserted}, nil
 }
 
 func (h *Hub) inject(topic string, payload []byte, retain bool, userProps []packets.UserProperty) error {

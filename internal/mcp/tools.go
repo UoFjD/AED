@@ -39,25 +39,25 @@ type emitParams struct {
 	ReplyTo       string          `json:"reply_to"`
 }
 
-func (s *Server) execEmit(ctx context.Context, ag *store.Agent, in emitParams) (int64, int, error) {
+func (s *Server) emitIngressRequest(ag *store.Agent, in emitParams) (hub.IngressRequest, error) {
 	if in.Topic == "" {
-		return 0, 0, fmt.Errorf("[EINVAL] topic is required")
+		return hub.IngressRequest{}, fmt.Errorf("[EINVAL] topic is required")
 	}
 	if in.Topic == "sys" || strings.HasPrefix(in.Topic, "sys/") {
-		return 0, 0, fmt.Errorf("[EPERM] agents cannot emit to sys/#")
+		return hub.IngressRequest{}, fmt.Errorf("[EPERM] agents cannot emit to sys/#")
 	}
 	if !config.HasCapability(ag.Capabilities, "emit:"+in.Topic) {
-		return 0, 0, fmt.Errorf("[EPERM] agent %q lacks emit capability for %q", ag.ID, in.Topic)
+		return hub.IngressRequest{}, fmt.Errorf("[EPERM] agent %q lacks emit capability for %q", ag.ID, in.Topic)
 	}
 	if len(in.Payload) == 0 {
-		return 0, 0, fmt.Errorf("[EINVAL] payload is required")
+		return hub.IngressRequest{}, fmt.Errorf("[EINVAL] payload is required")
 	}
 	if len(in.Payload) > maxEmitPayloadBytes {
-		return 0, 0, fmt.Errorf("[EINVAL] payload too large (%d bytes > 32KiB); write heavy data to a file or slot", len(in.Payload))
+		return hub.IngressRequest{}, fmt.Errorf("[EINVAL] payload too large (%d bytes > 32KiB); write heavy data to a file or slot", len(in.Payload))
 	}
 
 	turnID, nextTTL, _ := s.currentTurnTTLAndID(ag.ID)
-	res, err := s.hub.Ingress(ctx, hub.IngressRequest{
+	return hub.IngressRequest{
 		Topic:           in.Topic,
 		Sender:          "agent:" + ag.ID,
 		CallerAgentID:   ag.ID,
@@ -67,7 +67,15 @@ func (s *Server) execEmit(ctx context.Context, ag *store.Agent, in emitParams) (
 		FenceEpoch:      in.FenceEpoch,
 		ReplyTo:         in.ReplyTo,
 		PayloadJSON:     string(in.Payload),
-	})
+	}, nil
+}
+
+func (s *Server) execEmit(ctx context.Context, ag *store.Agent, in emitParams) (int64, int, error) {
+	req, err := s.emitIngressRequest(ag, in)
+	if err != nil {
+		return 0, 0, err
+	}
+	res, err := s.hub.Ingress(ctx, req)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -167,27 +175,9 @@ func (s *Server) toolAwait(ctx context.Context, ag *store.Agent, raw json.RawMes
 		}
 	}
 
-	var emittedSeq int64
-	var emittedTTL int
-	if in.Emit != nil {
-		seq, ttl, err := s.execEmit(ctx, ag, *in.Emit)
-		if err != nil {
-			return nil, err
-		}
-		emittedSeq = seq
-		emittedTTL = ttl
-		armedAt = seq
-	}
-
-	if in.SinceSeq != nil {
-		armedAt = *in.SinceSeq
-	} else if in.Emit == nil && !hasTurn {
-		armedAt, _ = s.store.LatestSeq(ctx)
-	}
-
 	dl := time.Now().Add(time.Duration(in.TimeoutSec) * time.Second).UnixMilli()
 	waitID := "w_" + xid.New().String()
-	err := s.store.CreateWait(ctx, store.Wait{
+	wait := store.Wait{
 		ID:            waitID,
 		AgentID:       ag.ID,
 		ArmedAtSeq:    armedAt,
@@ -197,10 +187,42 @@ func (s *Server) toolAwait(ctx context.Context, ag *store.Agent, raw json.RawMes
 		ObligationIDs: in.Obligations,
 		DeadlineMS:    &dl,
 		Status:        "armed",
-	})
-	if err != nil {
-		return nil, err
 	}
+
+	var emittedSeq int64
+	var emittedTTL int
+	if in.Emit != nil {
+		req, err := s.emitIngressRequest(ag, *in.Emit)
+		if err != nil {
+			return nil, err
+		}
+		var armedAtOverride *int64
+		if in.SinceSeq != nil {
+			armedAtOverride = in.SinceSeq
+		}
+		res, err := s.hub.IngressAndArmWait(ctx, req, wait, armedAtOverride)
+		if err != nil {
+			return nil, err
+		}
+		emittedSeq = res.Event.Seq
+		emittedTTL = res.Event.GroundingTTL
+		if armedAtOverride != nil {
+			armedAt = *armedAtOverride
+		} else {
+			armedAt = emittedSeq
+		}
+	} else {
+		if in.SinceSeq != nil {
+			armedAt = *in.SinceSeq
+		} else if !hasTurn {
+			armedAt, _ = s.store.LatestSeq(ctx)
+		}
+		wait.ArmedAtSeq = armedAt
+		if err := s.store.CreateWait(ctx, wait); err != nil {
+			return nil, err
+		}
+	}
+
 	if s.tc != nil {
 		s.tc.TriggerReconcile()
 	}
