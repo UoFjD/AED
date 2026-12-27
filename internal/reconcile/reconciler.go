@@ -616,9 +616,9 @@ func (r *Reconciler) evalWaitPredicate(ctx context.Context, w store.Wait, now in
 			if o.Status != "resolved" && o.Status != "blocked" && o.Status != "cancelled" {
 				return false, nil, false
 			}
-			// Collect corresponding obligation events if present
+			// Collect corresponding obligation events from other actors (skip self-emitted open events)
 			for _, ev := range sinceEvs {
-				if ev.Topic == "sys/obligation/"+oid {
+				if ev.Topic == "sys/obligation/"+oid && ev.Sender != "agent:"+w.AgentID {
 					addEv(ev)
 				}
 			}

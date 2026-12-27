@@ -267,7 +267,7 @@ func (p *Pool) bootProcess(
 		return false, err
 	}
 
-	initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	initCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	caps, err := cl.initialize(initCtx)
 	if err != nil {
@@ -370,12 +370,18 @@ func (p *Pool) bootProcess(
 		}
 	}
 
-	// Optional explicit model selection via ACP session/set_model (best-effort)
+	// Optional explicit model selection via ACP session/set_model or session/set_config_option (best-effort)
 	if ac.Model != "" && sessID != "" {
-		_, _ = cl.call(initCtx, "session/set_model", map[string]any{
+		if _, err := cl.call(initCtx, "session/set_model", map[string]any{
 			"sessionId": sessID,
 			"modelId":   ac.Model,
-		})
+		}); err != nil {
+			_, _ = cl.call(initCtx, "session/set_config_option", map[string]any{
+				"sessionId": sessID,
+				"configId":  "model",
+				"value":     ac.Model,
+			})
+		}
 	}
 
 	proc := &agentProc{
