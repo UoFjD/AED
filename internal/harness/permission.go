@@ -1,0 +1,265 @@
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"github.com/rs/xid"
+
+	"github.com/aed-runtime/aed/internal/hub"
+)
+
+type PermissionOption struct {
+	OptionID string `json:"optionId"`
+	Kind     string `json:"kind"`
+	Name     string `json:"name"`
+}
+
+type ToolCallLocation struct {
+	Path string `json:"path"`
+	Line int    `json:"line,omitempty"`
+}
+
+type ToolCallInfo struct {
+	ToolCallID string             `json:"toolCallId"`
+	Title      string             `json:"title"`
+	Kind       string             `json:"kind"`
+	Locations  []ToolCallLocation `json:"locations"`
+	RawInput   map[string]any     `json:"rawInput"`
+}
+
+type PermissionParams struct {
+	SessionID string             `json:"sessionId"`
+	ToolCall  ToolCallInfo       `json:"toolCall"`
+	Options   []PermissionOption `json:"options"`
+}
+
+type PermissionRequest struct {
+	ReqID    string             `json:"req_id"`
+	AgentID  string             `json:"agent_id"`
+	ToolCall ToolCallInfo       `json:"tool_call"`
+	Options  []PermissionOption `json:"options"`
+}
+
+type PermissionDecision struct {
+	Allow  bool   `json:"allow"`
+	Reason string `json:"reason,omitempty"`
+}
+
+func isPathWithin(worktreePath, targetPath string) bool {
+	if worktreePath == "" || targetPath == "" {
+		return false
+	}
+	wtAbs, err := filepath.Abs(worktreePath)
+	if err != nil {
+		return false
+	}
+	if realWT, err := filepath.EvalSymlinks(wtAbs); err == nil {
+		wtAbs = realWT
+	}
+	wtAbs = filepath.Clean(wtAbs)
+
+	cand := targetPath
+	if !filepath.IsAbs(cand) {
+		cand = filepath.Join(wtAbs, cand)
+	}
+	cand = filepath.Clean(cand)
+
+	// Resolve symlinks on the deepest existing ancestor to defeat symlink escapes
+	resolved := resolveDeepest(cand)
+	if resolved == wtAbs {
+		return true
+	}
+	return strings.HasPrefix(resolved, wtAbs+string(filepath.Separator))
+}
+
+func resolveDeepest(p string) string {
+	cur := p
+	var tail []string
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			if realPath, err := filepath.EvalSymlinks(cur); err == nil {
+				parts := append([]string{realPath}, tail...)
+				return filepath.Clean(filepath.Join(parts...))
+			}
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+	}
+	return filepath.Clean(p)
+}
+
+func EvaluateAutoWorktree(worktreePath string, params PermissionParams) bool {
+	kind := strings.ToLower(params.ToolCall.Kind)
+	switch kind {
+	case "read", "search", "fetch", "think":
+		return true
+	case "execute":
+		if params.ToolCall.RawInput != nil {
+			for _, k := range []string{"cwd", "workdir", "directory"} {
+				if v, ok := params.ToolCall.RawInput[k].(string); ok && v != "" {
+					if !isPathWithin(worktreePath, v) {
+						return false
+					}
+				}
+			}
+		}
+		return true
+	default:
+		var paths []string
+		for _, loc := range params.ToolCall.Locations {
+			if loc.Path != "" {
+				paths = append(paths, loc.Path)
+			}
+		}
+		if params.ToolCall.RawInput != nil {
+			for _, k := range []string{"path", "file_path", "target_file", "filename"} {
+				if v, ok := params.ToolCall.RawInput[k].(string); ok && v != "" {
+					paths = append(paths, v)
+				}
+			}
+		}
+		if len(paths) == 0 {
+			return false
+		}
+		for _, p := range paths {
+			if !isPathWithin(worktreePath, p) {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+func PickOptionID(options []PermissionOption, allow bool) string {
+	for _, opt := range options {
+		k := strings.ToLower(opt.Kind)
+		if allow && (k == "allow_once" || k == "allow_always" || strings.HasPrefix(k, "allow")) {
+			return opt.OptionID
+		}
+		if !allow && (k == "reject_once" || k == "reject_always" || strings.HasPrefix(k, "reject") || strings.HasPrefix(k, "deny")) {
+			return opt.OptionID
+		}
+	}
+	if allow {
+		return "allow_once"
+	}
+	return "reject_once"
+}
+
+type PermissionBroker struct {
+	hub *hub.Hub
+
+	mu        sync.Mutex
+	pending   map[string]chan PermissionDecision
+	requests  map[string]PermissionRequest
+	forwarder func(PermissionRequest)
+}
+
+func NewPermissionBroker(hb *hub.Hub) *PermissionBroker {
+	pb := &PermissionBroker{
+		hub:      hb,
+		pending:  make(map[string]chan PermissionDecision),
+		requests: make(map[string]PermissionRequest),
+	}
+	// Listen for MQTT human/reply/<req_id> decisions
+	hb.OnIngressEvent(func(ev hubEvent) {
+		if !strings.HasPrefix(ev.Topic, "human/reply/") {
+			return
+		}
+		reqID := strings.TrimPrefix(ev.Topic, "human/reply/")
+		var dec PermissionDecision
+		if err := json.Unmarshal([]byte(ev.PayloadJSON), &dec); err != nil {
+			return
+		}
+		_ = pb.Resolve(reqID, dec.Allow, dec.Reason)
+	})
+	return pb
+}
+
+func (pb *PermissionBroker) SetForwarder(fn func(PermissionRequest)) {
+	pb.mu.Lock()
+	defer pb.mu.Unlock()
+	pb.forwarder = fn
+}
+
+func (pb *PermissionBroker) ListPending() []PermissionRequest {
+	pb.mu.Lock()
+	defer pb.mu.Unlock()
+	out := make([]PermissionRequest, 0, len(pb.requests))
+	for _, r := range pb.requests {
+		out = append(out, r)
+	}
+	return out
+}
+
+func (pb *PermissionBroker) Resolve(reqID string, allow bool, reason string) error {
+	pb.mu.Lock()
+	ch, ok := pb.pending[reqID]
+	if ok {
+		delete(pb.pending, reqID)
+		delete(pb.requests, reqID)
+	}
+	pb.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("permission request %q not found or already resolved", reqID)
+	}
+	select {
+	case ch <- PermissionDecision{Allow: allow, Reason: reason}:
+	default:
+	}
+	_ = pb.hub.ClearRetained("human/permission/" + reqID)
+	return nil
+}
+
+func (pb *PermissionBroker) Request(ctx context.Context, agentID string, params PermissionParams) (PermissionDecision, error) {
+	reqID := "perm_" + xid.New().String()
+	req := PermissionRequest{
+		ReqID:    reqID,
+		AgentID:  agentID,
+		ToolCall: params.ToolCall,
+		Options:  params.Options,
+	}
+	ch := make(chan PermissionDecision, 1)
+
+	pb.mu.Lock()
+	pb.pending[reqID] = ch
+	pb.requests[reqID] = req
+	fwd := pb.forwarder
+	pb.mu.Unlock()
+
+	payload, _ := json.Marshal(req)
+	ttl0 := 0
+	_, _ = pb.hub.Ingress(ctx, hub.IngressRequest{
+		Topic:        "human/permission/" + reqID,
+		Sender:       "agent:" + agentID,
+		GroundingTTL: &ttl0,
+		PayloadJSON:  string(payload),
+		Retain:       true,
+	})
+	if fwd != nil {
+		go fwd(req)
+	}
+
+	select {
+	case dec := <-ch:
+		return dec, nil
+	case <-ctx.Done():
+		pb.mu.Lock()
+		delete(pb.pending, reqID)
+		delete(pb.requests, reqID)
+		pb.mu.Unlock()
+		_ = pb.hub.ClearRetained("human/permission/" + reqID)
+		return PermissionDecision{Allow: false, Reason: "cancelled"}, ctx.Err()
+	}
+}

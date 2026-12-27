@@ -184,6 +184,10 @@ func ResolvePaths(workspaceAbs string) (Paths, error) {
 		rtBase = filepath.Join(os.TempDir(), fmt.Sprintf("aed-%d", os.Getuid()))
 	}
 	rtDir := filepath.Join(rtBase, "aed", hash16)
+	// Enforce Linux sun_path 108-byte limit even when XDG_RUNTIME_DIR is unusually long.
+	if len(filepath.Join(rtDir, "mqtt.sock")) > 100 {
+		rtDir = filepath.Join(os.TempDir(), fmt.Sprintf("aed-%d", os.Getuid()), hash16)
+	}
 	stateDir := filepath.Join(abs, ".aed")
 
 	return Paths{
