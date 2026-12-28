@@ -29,19 +29,15 @@ GROUP BY a.id ORDER BY a.id;
 
 -- 2) Immediate causal fan-out: distinct child turns directly triggered by each
 -- turn's emitted events, via child trigger_seqs_json -> events.causation_turn_id,
--- or causation_seq falling back to the turn whose trigger_seqs_json contains it.
--- Counts each child once despite multi-event/duplicate triggers; one hop only,
--- not a recursive graph or transitive amplification.
+-- or the producer of the event referenced by causation_seq. Never attribute
+-- production to an arbitrary consumer of that event.
 WITH links AS (
-  SELECT DISTINCT t.id AS child_turn_id,
-         COALESCE(e.causation_turn_id,
-                  (SELECT p.id FROM turns p
-                   CROSS JOIN json_each(p.trigger_seqs_json) jp
-                   WHERE e.causation_seq IS NOT NULL AND jp.value = e.causation_seq
-                   ORDER BY p.id LIMIT 1)) AS parent_turn_id
+  SELECT t.id AS child_turn_id,
+         COALESCE(e.causation_turn_id, upstream.causation_turn_id) AS parent_turn_id
   FROM turns t
   CROSS JOIN json_each(t.trigger_seqs_json) jt
   JOIN events e ON e.seq = jt.value
+  LEFT JOIN events upstream ON upstream.seq = e.causation_seq
 )
 SELECT p.id AS parent_turn_id, p.agent_id,
        COUNT(DISTINCT l.child_turn_id) AS immediate_child_turns
@@ -57,7 +53,7 @@ SELECT (SELECT * FROM pragma_page_count()) AS page_count,
 
 -- 4) Sequence lag from latest event to each agent's wake eval cursor
 -- (last_wake_eval_seq), NOT inbox unread count. Masked/stalled agents can retain
--- large lag; stale cursors below max_event_seq clamp to 0.
+-- large lag; cursors above max_event_seq clamp to 0.
 SELECT a.id AS agent_id, a.last_wake_eval_seq,
        (SELECT COALESCE(MAX(seq), 0) FROM events) AS max_event_seq,
        MAX(0, (SELECT COALESCE(MAX(seq), 0) FROM events) - a.last_wake_eval_seq) AS seq_lag,
