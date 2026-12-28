@@ -1463,16 +1463,34 @@ func (s *Store) GetTurn(ctx context.Context, turnID int64) (*Turn, error) {
 }
 
 func (s *Store) ListTurns(ctx context.Context, agentID string, limit int) ([]Turn, error) {
+	return s.listTurns(ctx, agentID, 0, limit)
+}
+
+func (s *Store) ListTurnsBefore(ctx context.Context, agentID string, beforeID int64, limit int) ([]Turn, error) {
+	return s.listTurns(ctx, agentID, beforeID, limit)
+}
+
+func (s *Store) listTurns(ctx context.Context, agentID string, beforeID int64, limit int) ([]Turn, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	var rows *sql.Rows
-	var err error
-	if agentID == "" {
-		rows, err = s.rdb.QueryContext(ctx, `SELECT `+turnCols+` FROM turns ORDER BY id DESC LIMIT ?`, limit)
-	} else {
-		rows, err = s.rdb.QueryContext(ctx, `SELECT `+turnCols+` FROM turns WHERE agent_id = ? ORDER BY id DESC LIMIT ?`, agentID, limit)
+	conds := []string{}
+	args := []any{}
+	if agentID != "" {
+		conds = append(conds, "agent_id = ?")
+		args = append(args, agentID)
 	}
+	if beforeID > 0 {
+		conds = append(conds, "id < ?")
+		args = append(args, beforeID)
+	}
+	q := `SELECT ` + turnCols + ` FROM turns`
+	if len(conds) > 0 {
+		q += ` WHERE ` + strings.Join(conds, " AND ")
+	}
+	q += ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.rdb.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1580,6 +1598,14 @@ func (s *Store) GetTranscriptItemByID(ctx context.Context, itemID int64) (*Trans
 }
 
 func (s *Store) SearchTranscript(ctx context.Context, agentID string, turnID *int64, query string, limit int) ([]TranscriptItem, error) {
+	return s.searchTranscript(ctx, agentID, turnID, 0, query, limit)
+}
+
+func (s *Store) SearchTranscriptBefore(ctx context.Context, agentID string, turnID *int64, beforeID int64, query string, limit int) ([]TranscriptItem, error) {
+	return s.searchTranscript(ctx, agentID, turnID, beforeID, query, limit)
+}
+
+func (s *Store) searchTranscript(ctx context.Context, agentID string, turnID *int64, beforeID int64, query string, limit int) ([]TranscriptItem, error) {
 	if limit <= 0 {
 		limit = 20
 	}
@@ -1589,7 +1615,8 @@ func (s *Store) SearchTranscript(ctx context.Context, agentID string, turnID *in
 	// Safely quote query for FTS5 whenever it contains non-alphanumeric syntax chars or FTS5 boolean operators.
 	ftsQuery := quoteFTS5Query(query)
 	q := `
-		SELECT ti.id, ti.turn_id, ti.agent_id, ti.item_seq, ti.kind, ti.tool_name, ti.exit_code, ti.content_text, ti.raw_json, ti.created_at
+		SELECT ti.id, ti.turn_id, ti.agent_id, ti.item_seq, ti.kind, ti.tool_name, ti.exit_code,
+		       snippet(transcript_fts, 3, '[', ']', '...', 16), ti.created_at
 		FROM transcript_fts f
 		JOIN transcript_items ti ON ti.id = f.rowid
 		WHERE transcript_fts MATCH ?`
@@ -1602,6 +1629,10 @@ func (s *Store) SearchTranscript(ctx context.Context, agentID string, turnID *in
 		q += ` AND ti.turn_id = ?`
 		args = append(args, *turnID)
 	}
+	if beforeID > 0 {
+		q += ` AND ti.id < ?`
+		args = append(args, beforeID)
+	}
 	q += ` ORDER BY ti.id DESC LIMIT ?`
 	args = append(args, limit)
 
@@ -1613,13 +1644,12 @@ func (s *Store) SearchTranscript(ctx context.Context, agentID string, turnID *in
 	var out []TranscriptItem
 	for rows.Next() {
 		var it TranscriptItem
-		var tn, raw sql.NullString
+		var tn sql.NullString
 		var ec sql.NullInt64
-		if err := rows.Scan(&it.ID, &it.TurnID, &it.AgentID, &it.ItemSeq, &it.Kind, &tn, &ec, &it.ContentText, &raw, &it.CreatedAt); err != nil {
+		if err := rows.Scan(&it.ID, &it.TurnID, &it.AgentID, &it.ItemSeq, &it.Kind, &tn, &ec, &it.ContentText, &it.CreatedAt); err != nil {
 			return nil, err
 		}
 		it.ToolName = tn.String
-		it.RawJSON = raw.String
 		if ec.Valid {
 			v := int(ec.Int64)
 			it.ExitCode = &v

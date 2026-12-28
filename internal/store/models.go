@@ -157,6 +157,7 @@ type TranscriptItem struct {
 	ExitCode    *int   `json:"exit_code,omitempty"`
 	ContentText string `json:"content_text"`
 	RawJSON     string `json:"raw_json,omitempty"`
+	Truncated   bool   `json:"truncated,omitempty"`
 	CreatedAt   int64  `json:"created_at"`
 }
 

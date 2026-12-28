@@ -8,12 +8,17 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/aed-runtime/aed/internal/config"
 	"github.com/aed-runtime/aed/internal/store"
 )
 
-const transcriptTruncateBytes = 4096
+const (
+	transcriptDefaultMaxBytes      = 8192
+	transcriptTextPreviewBytes     = 512
+	transcriptToolNamePreviewBytes = 64
+)
 
 func (s *Server) toolInspect(ctx context.Context, ag *store.Agent, raw json.RawMessage) (any, error) {
 	var in struct {
@@ -166,12 +171,26 @@ func (s *Server) toolInspect(ctx context.Context, ag *store.Agent, raw json.RawM
 			}
 			scope = &id
 		}
+		beforeID := int64(0)
+		if beforeStr := qvals.Get("before_id"); beforeStr != "" {
+			id, err := strconv.ParseInt(beforeStr, 10, 64)
+			if err != nil || id <= 0 {
+				return nil, fmt.Errorf("[EINVAL] invalid before_id %q", beforeStr)
+			}
+			beforeID = id
+		}
 		if in.Query != "" {
-			hits, err := s.store.SearchTranscript(ctx, targetAgent, scope, in.Query, in.Limit)
+			var hits []store.TranscriptItem
+			var err error
+			if beforeID > 0 {
+				hits, err = s.store.SearchTranscriptBefore(ctx, targetAgent, scope, beforeID, in.Query, in.Limit)
+			} else {
+				hits, err = s.store.SearchTranscript(ctx, targetAgent, scope, in.Query, in.Limit)
+			}
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"matches": truncateItems(hits, false)}, nil
+			return compactTranscriptMatches(hits), nil
 		}
 		if scope != nil {
 			turnID := *scope
@@ -189,8 +208,7 @@ func (s *Server) toolInspect(ctx context.Context, ag *store.Agent, raw json.RawM
 					return nil, fmt.Errorf("[EINVAL] item %d does not belong to %s turn %d", iid, targetAgent, turnID)
 				}
 				if !full {
-					arr := truncateItems([]store.TranscriptItem{*it}, false)
-					return arr[0], nil
+					return compactTranscriptItem(*it), nil
 				}
 				return it, nil
 			}
@@ -205,17 +223,35 @@ func (s *Server) toolInspect(ctx context.Context, ag *store.Agent, raw json.RawM
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{
-				"turn":  turn,
-				"items": truncateItems(items, full),
-			}, nil
+			if beforeID > 0 {
+				older := make([]store.TranscriptItem, 0, len(items))
+				for _, it := range items {
+					if it.ID < beforeID {
+						older = append(older, it)
+					}
+				}
+				items = older
+			}
+			if full {
+				return map[string]any{
+					"turn":  turn,
+					"items": truncateItems(items, true),
+				}, nil
+			}
+			return compactTranscriptTurn(turn, items), nil
 		}
 		// Default: list recent turns for agent
-		turns, err := s.store.ListTurns(ctx, targetAgent, in.Limit)
+		var turns []store.Turn
+		var err error
+		if beforeID > 0 {
+			turns, err = s.store.ListTurnsBefore(ctx, targetAgent, beforeID, in.Limit)
+		} else {
+			turns, err = s.store.ListTurns(ctx, targetAgent, in.Limit)
+		}
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"turns": turns}, nil
+		return compactTranscriptTurns(turns), nil
 
 	case "files":
 		if rest == "" {
@@ -239,11 +275,176 @@ func truncateItems(items []store.TranscriptItem, full bool) []store.TranscriptIt
 	}
 	out := make([]store.TranscriptItem, len(items))
 	for i, it := range items {
-		if it.Kind == "tool_result" && len(it.ContentText) > transcriptTruncateBytes {
-			it.ContentText = it.ContentText[:transcriptTruncateBytes] +
-				fmt.Sprintf(" ... [truncated %d bytes; inspect with ?item_id=%d&full=true]", len(it.ContentText)-transcriptTruncateBytes, it.ID)
-		}
-		out[i] = it
+		out[i] = compactTranscriptItem(it)
 	}
 	return out
+}
+
+func compactTranscriptItem(it store.TranscriptItem) store.TranscriptItem {
+	truncated := it.RawJSON != ""
+	if preview, cut := truncateUTF8(it.ContentText, transcriptTextPreviewBytes); cut {
+		removed := len(it.ContentText) - len(preview)
+		if removed < 0 {
+			removed = 0
+		}
+		it.ContentText = fmt.Sprintf("%s ... [truncated %d bytes; inspect with ?item_id=%d&full=true]", preview, removed, it.ID)
+		truncated = true
+	}
+	if preview, cut := truncateUTF8(it.ToolName, transcriptToolNamePreviewBytes); cut {
+		it.ToolName = preview + "... [truncated]"
+		truncated = true
+	}
+	it.RawJSON = ""
+	it.Truncated = truncated
+	return it
+}
+
+func truncateUTF8(s string, maxBytes int) (string, bool) {
+	if len(s) <= maxBytes && utf8.ValidString(s) {
+		return s, false
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
+	}
+	if len(s) <= maxBytes {
+		return s, true
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut], true
+}
+
+func anyItemTruncated(items []store.TranscriptItem) bool {
+	for _, it := range items {
+		if it.Truncated {
+			return true
+		}
+	}
+	return false
+}
+
+func compactTranscriptTurn(turn *store.Turn, items []store.TranscriptItem) map[string]any {
+	turnCopy := *turn
+	turnTruncated := false
+	if preview, cut := truncateUTF8(turnCopy.HumanPrompt, transcriptTextPreviewBytes); cut {
+		turnCopy.HumanPrompt = preview + "... [truncated]"
+		turnTruncated = true
+	}
+	compact := truncateItems(items, false)
+	selected := []store.TranscriptItem{}
+	for i := len(compact) - 1; i >= 0; i-- {
+		cand := make([]store.TranscriptItem, 0, len(selected)+1)
+		cand = append(cand, compact[i])
+		cand = append(cand, selected...)
+		omitted := i > 0
+		res := transcriptTurnResult(&turnCopy, cand, omitted, turnTruncated || omitted || anyItemTruncated(cand))
+		if serializedLen(res) > transcriptDefaultMaxBytes {
+			break
+		}
+		selected = cand
+	}
+	omitted := len(selected) < len(compact)
+	return transcriptTurnResult(&turnCopy, selected, omitted, turnTruncated || omitted || anyItemTruncated(selected))
+}
+
+func transcriptTurnResult(turn *store.Turn, items []store.TranscriptItem, omitted, truncated bool) map[string]any {
+	if items == nil {
+		items = []store.TranscriptItem{}
+	}
+	res := map[string]any{"turn": turn, "items": items}
+	if truncated {
+		res["truncated"] = true
+	}
+	if omitted {
+		res["has_more"] = true
+		if len(items) > 0 {
+			res["next_before_id"] = items[0].ID
+		}
+	}
+	return res
+}
+
+func compactTranscriptMatches(hits []store.TranscriptItem) map[string]any {
+	compact := truncateItems(hits, false)
+	selected := []store.TranscriptItem{}
+	for i := range compact {
+		cand := make([]store.TranscriptItem, 0, len(selected)+1)
+		cand = append(cand, selected...)
+		cand = append(cand, compact[i])
+		omitted := i+1 < len(compact)
+		res := transcriptMatchesResult(cand, omitted, omitted || anyItemTruncated(cand))
+		if serializedLen(res) > transcriptDefaultMaxBytes {
+			break
+		}
+		selected = cand
+	}
+	omitted := len(selected) < len(compact)
+	return transcriptMatchesResult(selected, omitted, omitted || anyItemTruncated(selected))
+}
+
+func transcriptMatchesResult(items []store.TranscriptItem, omitted, truncated bool) map[string]any {
+	if items == nil {
+		items = []store.TranscriptItem{}
+	}
+	res := map[string]any{"matches": items}
+	if truncated {
+		res["truncated"] = true
+	}
+	if omitted {
+		res["has_more"] = true
+		if len(items) > 0 {
+			res["next_before_id"] = items[len(items)-1].ID
+		}
+	}
+	return res
+}
+
+func compactTranscriptTurns(turns []store.Turn) map[string]any {
+	compact := make([]store.Turn, len(turns))
+	anyTrunc := false
+	for i, t := range turns {
+		if preview, cut := truncateUTF8(t.HumanPrompt, transcriptTextPreviewBytes); cut {
+			t.HumanPrompt = preview + "... [truncated]"
+			anyTrunc = true
+		}
+		compact[i] = t
+	}
+	selected := []store.Turn{}
+	for i := range compact {
+		cand := make([]store.Turn, 0, len(selected)+1)
+		cand = append(cand, selected...)
+		cand = append(cand, compact[i])
+		omitted := i+1 < len(compact)
+		res := transcriptTurnsResult(cand, omitted, anyTrunc || omitted)
+		if serializedLen(res) > transcriptDefaultMaxBytes {
+			break
+		}
+		selected = cand
+	}
+	omitted := len(selected) < len(compact)
+	return transcriptTurnsResult(selected, omitted, anyTrunc || omitted)
+}
+
+func transcriptTurnsResult(turns []store.Turn, omitted, truncated bool) map[string]any {
+	if turns == nil {
+		turns = []store.Turn{}
+	}
+	res := map[string]any{"turns": turns}
+	if truncated {
+		res["truncated"] = true
+	}
+	if omitted {
+		res["has_more"] = true
+		if len(turns) > 0 {
+			res["next_before_id"] = turns[len(turns)-1].ID
+		}
+	}
+	return res
+}
+
+func serializedLen(v any) int {
+	b, _ := json.Marshal(v)
+	return len(b)
 }
