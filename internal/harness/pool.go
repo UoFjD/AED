@@ -722,13 +722,11 @@ func (p *Pool) Spawn(ctx context.Context, parentID string, req mcp.SpawnRequest)
 		{Filter: "inbox/" + req.Name, Wake: true}, {Filter: "irq/critical/#", Wake: true},
 	}, nil, nil); err != nil {
 		_ = p.store.UpdateAgentState(ctx, req.Name, "stopped")
-		_ = p.store.ForfeitRemainingTurns(ctx, req.Name)
 		return nil, err
 	}
 	forkedOK, err := p.bootProcess(ctx, req.Name, childAC, preset, wtPath, "", forkFromSession, 0, false)
 	if err != nil {
 		_ = p.store.UpdateAgentState(ctx, req.Name, "stopped")
-		_ = p.store.ForfeitRemainingTurns(ctx, req.Name)
 		// Preserve the checkout even if startup failed or the turn budget expired.
 		return nil, err
 	}
@@ -756,13 +754,13 @@ func (p *Pool) HandleAgentExpired(ctx context.Context, ag store.Agent) {
 	if ok {
 		proc.client.close()
 	}
-	_ = p.store.UpdateAgentState(ctx, ag.ID, "stopped")
-	_ = p.store.CancelWaitsForAgent(ctx, ag.ID)
-	_, _ = p.store.ReleaseLeasesForAgent(ctx, ag.ID)
 	// Preserve the checkout even if startup failed or the turn budget expired.
-	// Refund unused turns back to parent once (PRD §5.8).
+	// Refund unused turns back to parent (PRD §5.8)
 	if ag.ParentID != "" {
-		_, _ = p.store.RefundAgentTurns(ctx, ag.ID)
+		rem := ag.MaxTurns - ag.TurnsUsed
+		if rem > 0 {
+			_ = p.store.AdjustAgentTurns(ctx, ag.ParentID, 0, rem, nil)
+		}
 	}
 }
 

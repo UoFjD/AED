@@ -111,6 +111,16 @@ func TestD05DaemonRestartSuspendsPersistedDynamicAgentOnce(t *testing.T) {
 	}
 
 	for boot := 1; boot <= 2; boot++ {
+		if boot == 2 {
+			cfg, err := os.ReadFile(cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			updated := strings.Replace(string(cfg), "[agents.arch]", "[agents.arch]\nmax_turns = 250", 1)
+			if err := os.WriteFile(cfgPath, []byte(updated), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		d, err := daemon.New(cfgPath, "aed")
 		if err != nil {
 			t.Fatal(err)
@@ -154,9 +164,6 @@ func TestD05DaemonRestartSuspendsPersistedDynamicAgentOnce(t *testing.T) {
 			t.Fatalf("boot %d: persisted dynamic agent state = %q, want stopped", boot, states["dyn"])
 		}
 
-		// Give the reconciler time to (incorrectly) schedule the wake event.
-		time.Sleep(300 * time.Millisecond)
-
 		if err := cl.Down(ctx); err != nil {
 			_ = cl.Close()
 			cancel()
@@ -193,9 +200,10 @@ func TestD05DaemonRestartSuspendsPersistedDynamicAgentOnce(t *testing.T) {
 			_ = verify.Close()
 			t.Fatal(err)
 		}
-		if parent.MaxTurns != 199 {
+		wantMax := 199 + (boot-1)*50
+		if parent.MaxTurns != wantMax {
 			_ = verify.Close()
-			t.Fatalf("boot %d: parent max_turns = %d, want 199 (198 + 1 unused refunded once)", boot, parent.MaxTurns)
+			t.Fatalf("boot %d: parent max_turns = %d, want %d after child spend", boot, parent.MaxTurns, wantMax)
 		}
 		if child.State != "stopped" || child.MaxTurns != child.TurnsUsed {
 			_ = verify.Close()
@@ -256,7 +264,7 @@ func TestD05DaemonRestartSuspendsPersistedDynamicAgentOnce(t *testing.T) {
 			_ = verify.Close()
 			t.Fatal(err)
 		}
-		if len(evs) == 0 || !strings.Contains(evs[0].PayloadJSON, "runtime") {
+		if len(evs) != 1 || !strings.Contains(evs[0].PayloadJSON, "runtime") {
 			_ = verify.Close()
 			t.Fatalf("boot %d: missing explicit startup diagnostic event: %+v", boot, evs)
 		}

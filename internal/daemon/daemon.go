@@ -254,19 +254,19 @@ func (d *Daemon) suspendUnconfiguredAgents(ctx context.Context) error {
 		if _, configured := d.cfg.Agents[ag.ID]; configured {
 			continue
 		}
-		refunded := 0
-		if ag.ParentID != "" && ag.MaxTurns > ag.TurnsUsed {
-			refunded = ag.MaxTurns - ag.TurnsUsed
+		if err := d.store.SuspendUnconfiguredAgent(ctx, ag.ID); err != nil {
+			return err
 		}
-		d.pool.HandleAgentExpired(ctx, ag)
+		if ag.State == "stopped" {
+			continue
+		}
 		reason := "missing runtime config on startup"
 		payload, _ := json.Marshal(map[string]any{
-			"agent":          ag.ID,
-			"parent_id":      ag.ParentID,
-			"state":          "stopped",
-			"reason":         reason,
-			"worktree_path":  ag.WorktreePath,
-			"refunded_turns": refunded,
+			"agent":         ag.ID,
+			"parent_id":     ag.ParentID,
+			"state":         "stopped",
+			"reason":        reason,
+			"worktree_path": ag.WorktreePath,
 		})
 		ttl0 := 0
 		if _, err := d.hub.Ingress(ctx, hub.IngressRequest{
