@@ -22,6 +22,7 @@ model = "opencode-go/deepseek-v4.1-flash"
 autostart = true
 worktree = "shared"
 permission_mode = "delegate"
+# Editable cumulative cap. Short trial: ~8 batches. For ~64 batches set 128 here and 64 below.
 max_turns = 16
 capabilities = ["sub:inbox/master", "wake:inbox/master", "obligation:open", "inspect:obligation", "emit:bus/review/check"]
 subscriptions = [{filter = "inbox/master", wake = true}]
@@ -43,6 +44,7 @@ model = "opencode-go/deepseek-v4.1-flash"
 autostart = true
 worktree = "isolated"
 permission_mode = "delegate"
+# Editable cumulative cap. Count corrections too. Zero means 200, not unlimited.
 max_turns = 8
 capabilities = ["sub:inbox/worker", "wake:inbox/worker", "obligation:resolve", "obligation:block", "inspect:obligation"]
 subscriptions = [{filter = "inbox/worker", wake = true}]

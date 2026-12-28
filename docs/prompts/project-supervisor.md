@@ -15,6 +15,15 @@ If there is no project goal, ask for one before spending model calls.
 Prefer DeepSeek as AED master and workers. Reuse a healthy instance. For new
 projects use the documented starter after checking the project trust boundary.
 Preserve existing settings and user changes. Never bypass permission checks.
+Before first startup size each agent’s cumulative max_turns for the project.
+The sample 16/8 covers about eight batches. A typical batch needs two master
+turns and one worker turn. Include corrections and reserve the review turn.
+Before each dispatch check remaining turns and instance limits. With one batch
+left, report the runway and propose absolute limits and a safe restart point.
+Use existing authority where granted. Otherwise ask once before raising an
+existing cap or restarting. Follow the operator guide. Never reset the DB,
+change identities to bypass limits, or assume a restart resets usage.
+
 Send one scoped task with a unique batch ID, concrete acceptance command, paths,
 constraints and known counterexamples. Verify that an obligation exists before
 retrying. Track work until completion, a concrete blocker or a human decision.

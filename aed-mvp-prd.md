@@ -86,7 +86,7 @@ preset = "claude"
 autostart = true
 worktree = "shared"              # "shared" | "isolated" (.aed/worktrees/<id>)
 permission_mode = "delegate"     # "auto_worktree" | "delegate" | "deny"
-max_turns = 200                  # cgroup 累计轮次配额上限
+max_turns = 200                  # 该 Agent 的累计轮数上限，省略或非正数取 200，跨重启保留已用量
 instructions = "You are the initial Master coordinator for FFFF CPU. Decompose work via aed_obligation and sleep via aed_await."
 # 可选远程执行字段（用于 M4 远程 SSH Agent，默认省略表示本地执行）：
 # host = "ssh://user@fpga-vm"
