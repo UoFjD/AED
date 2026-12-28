@@ -207,15 +207,28 @@ func cmdDown(args []string) error {
 	if err := cl.Down(context.Background()); err != nil {
 		return err
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if !daemon.IsRunning(paths) {
-			break
-		}
-		time.Sleep(30 * time.Millisecond)
+	if err := waitForDaemonStop(paths, 5*time.Second); err != nil {
+		return err
 	}
 	fmt.Printf("aed instance %q stopped\n", cfg.Instance.Name)
 	return nil
+}
+
+func waitForDaemonStop(paths config.Paths, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		held, err := daemon.InstanceLockHeld(paths.LockFile)
+		if err != nil {
+			return fmt.Errorf("probe daemon lock: %w", err)
+		}
+		if !held {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("timed out after %s waiting for daemon lock %s to be released", timeout, paths.LockFile)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
 }
 
 func cmdStatus(args []string) error {

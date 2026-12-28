@@ -43,14 +43,8 @@ func (l *InstanceLock) Release() error {
 }
 
 func IsRunning(paths config.Paths) bool {
-	f, err := os.OpenFile(paths.LockFile, os.O_RDWR, 0o600)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err == nil {
-		// Lock was free -> no daemon running
-		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+	held, err := InstanceLockHeld(paths.LockFile)
+	if err != nil || !held {
 		return false
 	}
 	conn, err := net.DialTimeout("unix", paths.RunSock, 500*time.Millisecond)
@@ -59,4 +53,43 @@ func IsRunning(paths config.Paths) bool {
 	}
 	_ = conn.Close()
 	return true
+}
+
+type lockProbeState int
+
+const (
+	lockProbeMissing lockProbeState = iota
+	lockProbeFree
+	lockProbeHeld
+)
+
+func probeInstanceLock(lockPath string) (lockProbeState, error) {
+	f, err := os.OpenFile(lockPath, os.O_RDWR, 0o600)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return lockProbeMissing, nil
+		}
+		return lockProbeMissing, fmt.Errorf("open lock file %s: %w", lockPath, err)
+	}
+	defer f.Close()
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if err == unix.EWOULDBLOCK || err == unix.EAGAIN {
+			return lockProbeHeld, nil
+		}
+		return lockProbeMissing, fmt.Errorf("flock lock file %s: %w", lockPath, err)
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_UN); err != nil {
+		return lockProbeMissing, fmt.Errorf("unlock lock file %s: %w", lockPath, err)
+	}
+	return lockProbeFree, nil
+}
+
+// InstanceLockHeld reports whether the instance lock is currently held. A
+// missing lock file counts as not held; unexpected lock errors are returned.
+func InstanceLockHeld(lockPath string) (bool, error) {
+	state, err := probeInstanceLock(lockPath)
+	if err != nil {
+		return false, err
+	}
+	return state == lockProbeHeld, nil
 }
