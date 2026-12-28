@@ -383,8 +383,11 @@ stateDiagram-v2
     Running --> Fault: 进程意外退出 / RPC 断流
     Idle --> Fault: 进程意外退出
     Fault --> Idle: 自动重启进程并 session/load 恢复成功
-    Idle --> Stopped: 配额耗尽 / TTL 超时 / aed down
+    Idle --> Idle: 静态成员轮数耗尽，暂停派发
+    Idle --> Stopped: 动态成员轮数耗尽或 TTL 到期 / aed down
 ```
+
+静态成员的 `max_turns` 是累计调度门限。耗尽后保持 Idle，保留 ACP 进程、会话、订阅、游标和 Wait。已运行的 Turn 允许结束，等待的绝对截止时间继续计时。显式 `aed up` 使用原配置路径，通过本地控制面一次性应用静态成员轮数上限差值，保留已用量和子节点分配，并重新调度。修改其他有效配置时需重启，实例级上限仍独立生效。动态 Spawn 成员的退出和返还规则不变。
 
 ### 6.1 彻底消除“等待与到达竞态”的电平规则
 `waits` 不作为 Agent 的互斥主状态，而是附加在 Agent 上的正交装填记录：
@@ -464,7 +467,7 @@ ACP 初始化及会话建立共用 30 秒。CLI 等待实例就绪的期限为 3
 
 ### 7.3 CLI 命令清单
 ```bash
-aed up [config.toml]                 # 启动后台实例（幂等）
+aed up [config.toml]                 # 启动实例，已运行时仅在线应用静态成员 max_turns（幂等）
 aed down [config.toml]               # 优雅停止所有 ACP 进程并关闭实例
 aed status [--verbose] [config.toml]             # 打印实例内所有 Agent 状态、Worktree、Lease、未结 Obligation
 aed acp [config.toml]                # 作为标准 ACP Agent stdio 入口（未启动则自动 up）

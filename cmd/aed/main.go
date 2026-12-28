@@ -282,8 +282,12 @@ func cmdStatus(args []string) error {
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "AGENT\tPRESET\tSTATE\tTURNS\tHOST\tWORKTREE\tBRANCH")
 	for _, ag := range st.Agents {
+		state := ag.State
+		if state == "idle" && ag.ParentID == "" && ag.TurnsUsed >= ag.MaxTurns {
+			state = "idle (max_turns)"
+		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%d/%d\t%s\t%s\t%s\n",
-			ag.ID, ag.Preset, ag.State, ag.TurnsUsed, ag.MaxTurns, ag.Host, ag.WorktreeMode, ag.GitBranch)
+			ag.ID, ag.Preset, state, ag.TurnsUsed, ag.MaxTurns, ag.Host, ag.WorktreeMode, ag.GitBranch)
 	}
 	_ = tw.Flush()
 
