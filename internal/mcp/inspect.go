@@ -19,6 +19,7 @@ const (
 	transcriptTextPreviewBytes         = 512
 	transcriptToolNamePreviewBytes     = 64
 	transcriptTurnMetadataPreviewBytes = 256
+	transcriptTurnPreviewMaxBytes      = 4096
 	transcriptTriggerSeqPreview        = 32
 )
 
@@ -330,43 +331,52 @@ type pageMeta struct {
 	NextBeforeID int64
 }
 
-// boundedPage keeps the prefix of items (newest first in retention order) that fits
-// the default serialized budget, treating an extra lookahead record as has_more.
-func boundedPage[T any](items []T, limit int, reverse, baseTruncated bool, idFn func(T) int64, itemTruncated func(T) bool, build func([]T, pageMeta) map[string]any) map[string]any {
+// pageReserve measures the fixed response wrapper, including worst-case paging fields.
+func pageReserve(key string, turn *store.Turn) int {
+	probe := map[string]any{
+		key:              []any{},
+		"truncated":      true,
+		"has_more":       true,
+		"next_before_id": int64(9223372036854775807),
+	}
+	if turn != nil {
+		probe["turn"] = turn
+	}
+	return serializedLen(probe)
+}
+
+// fitPage linearly sums serialized record sizes in retention order (newest first).
+func fitPage[T any](items []T, limit, budget int, baseTruncated bool, idFn func(T) int64, truncFn func(T) bool) (int, pageMeta) {
 	lookahead := false
 	if limit > 0 && len(items) > limit {
 		items = items[:limit]
 		lookahead = true
 	}
-	prefixTruncated := make([]bool, len(items))
-	anyTrunc := baseTruncated
-	for i, it := range items {
-		if itemTruncated != nil && itemTruncated(it) {
-			anyTrunc = true
+	used, k := 0, 0
+	anyTruncated := false
+	for i := range items {
+		size := serializedLen(items[i])
+		if i > 0 {
+			size++
 		}
-		prefixTruncated[i] = anyTrunc
-	}
-	for k := len(items); k >= 0; k-- {
-		hasMore := lookahead || k < len(items)
-		meta := pageMeta{
-			Truncated: baseTruncated || hasMore || (k > 0 && prefixTruncated[k-1]),
-			HasMore:   hasMore,
+		if used+size > budget {
+			break
 		}
-		if hasMore && k > 0 {
-			meta.NextBeforeID = idFn(items[k-1])
-		}
-		if serializedLen(build(items[:k], meta)) <= transcriptDefaultMaxBytes {
-			if reverse && k > 1 {
-				rev := make([]T, k)
-				for i := range rev {
-					rev[i] = items[k-1-i]
-				}
-				return build(rev, meta)
-			}
-			return build(items[:k], meta)
+		used += size
+		k++
+		if truncFn != nil && truncFn(items[i]) {
+			anyTruncated = true
 		}
 	}
-	return build(items[:0], pageMeta{Truncated: baseTruncated || len(items) > 0, HasMore: len(items) > 0})
+	hasMore := lookahead || k < len(items)
+	meta := pageMeta{
+		Truncated: baseTruncated || anyTruncated || hasMore,
+		HasMore:   hasMore,
+	}
+	if hasMore && k > 0 {
+		meta.NextBeforeID = idFn(items[k-1])
+	}
+	return k, meta
 }
 
 func compactTurn(t store.Turn) (store.Turn, bool) {
@@ -415,41 +425,47 @@ func compactGitAnchor(a store.GitAnchor) (store.GitAnchor, bool) {
 	return a, truncated
 }
 
-func compactTranscriptTurn(turn *store.Turn, items []store.TranscriptItem, limit int) map[string]any {
-	turnCopy, turnTruncated := compactTurn(*turn)
-	compact := truncateItems(items, false)
-	return boundedPage(compact, limit, true, turnTruncated,
-		func(it store.TranscriptItem) int64 { return it.ID },
-		func(it store.TranscriptItem) bool { return it.Truncated },
-		func(page []store.TranscriptItem, meta pageMeta) map[string]any {
-			return transcriptTurnResult(&turnCopy, page, meta)
-		})
+func previewTurn(t store.Turn) (store.Turn, bool) {
+	t, truncated := compactTurn(t)
+	if serializedLen(t) > transcriptTurnPreviewMaxBytes {
+		return store.Turn{ID: t.ID, Truncated: true}, true
+	}
+	return t, truncated
 }
 
-func transcriptTurnResult(turn *store.Turn, items []store.TranscriptItem, meta pageMeta) map[string]any {
-	if items == nil {
-		items = []store.TranscriptItem{}
+func compactTranscriptTurn(turn *store.Turn, items []store.TranscriptItem, limit int) map[string]any {
+	turnCopy, turnTruncated := previewTurn(*turn)
+	compact := truncateItems(items, false)
+	fit := func(t store.Turn, truncated bool) (int, pageMeta) {
+		return fitPage(compact, limit, transcriptDefaultMaxBytes-pageReserve("items", &t), truncated,
+			func(it store.TranscriptItem) int64 { return it.ID },
+			func(it store.TranscriptItem) bool { return it.Truncated })
 	}
-	res := map[string]any{"turn": turn, "items": items}
+	k, meta := fit(turnCopy, turnTruncated)
+	if k == 0 && len(compact) > 0 {
+		turnCopy = store.Turn{ID: turn.ID, Truncated: true}
+		turnTruncated = true
+		k, meta = fit(turnCopy, turnTruncated)
+	}
+	page := compact[:k]
+	if k > 1 {
+		rev := make([]store.TranscriptItem, k)
+		for i := range rev {
+			rev[i] = compact[k-1-i]
+		}
+		page = rev
+	}
+	res := map[string]any{"turn": &turnCopy, "items": page}
 	applyPageMeta(res, meta)
 	return res
 }
 
 func compactTranscriptMatches(hits []store.TranscriptItem, limit int) map[string]any {
 	compact := truncateItems(hits, false)
-	return boundedPage(compact, limit, false, false,
+	k, meta := fitPage(compact, limit, transcriptDefaultMaxBytes-pageReserve("matches", nil), false,
 		func(it store.TranscriptItem) int64 { return it.ID },
-		func(it store.TranscriptItem) bool { return it.Truncated },
-		func(page []store.TranscriptItem, meta pageMeta) map[string]any {
-			return transcriptMatchesResult(page, meta)
-		})
-}
-
-func transcriptMatchesResult(items []store.TranscriptItem, meta pageMeta) map[string]any {
-	if items == nil {
-		items = []store.TranscriptItem{}
-	}
-	res := map[string]any{"matches": items}
+		func(it store.TranscriptItem) bool { return it.Truncated })
+	res := map[string]any{"matches": compact[:k]}
 	applyPageMeta(res, meta)
 	return res
 }
@@ -457,21 +473,12 @@ func transcriptMatchesResult(items []store.TranscriptItem, meta pageMeta) map[st
 func compactTranscriptTurns(turns []store.Turn, limit int) map[string]any {
 	compact := make([]store.Turn, len(turns))
 	for i, t := range turns {
-		compact[i], _ = compactTurn(t)
+		compact[i], _ = previewTurn(t)
 	}
-	return boundedPage(compact, limit, false, false,
+	k, meta := fitPage(compact, limit, transcriptDefaultMaxBytes-pageReserve("turns", nil), false,
 		func(t store.Turn) int64 { return t.ID },
-		func(t store.Turn) bool { return t.Truncated },
-		func(page []store.Turn, meta pageMeta) map[string]any {
-			return transcriptTurnsResult(page, meta)
-		})
-}
-
-func transcriptTurnsResult(turns []store.Turn, meta pageMeta) map[string]any {
-	if turns == nil {
-		turns = []store.Turn{}
-	}
-	res := map[string]any{"turns": turns}
+		func(t store.Turn) bool { return t.Truncated })
+	res := map[string]any{"turns": compact[:k]}
 	applyPageMeta(res, meta)
 	return res
 }

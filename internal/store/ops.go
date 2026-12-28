@@ -1578,7 +1578,7 @@ func (s *Store) GetTranscriptItemsBefore(ctx context.Context, turnID, beforeID i
 	if limit <= 0 {
 		limit = 50
 	}
-	q := `SELECT id, turn_id, agent_id, item_seq, kind, tool_name, exit_code, content_text, raw_json, created_at
+	q := `SELECT id, turn_id, agent_id, item_seq, kind, tool_name, exit_code, content_text, created_at
 		FROM transcript_items WHERE turn_id = ?`
 	args := []any{turnID}
 	if beforeID > 0 {
@@ -1595,13 +1595,12 @@ func (s *Store) GetTranscriptItemsBefore(ctx context.Context, turnID, beforeID i
 	var out []TranscriptItem
 	for rows.Next() {
 		var it TranscriptItem
-		var tn, raw sql.NullString
+		var tn sql.NullString
 		var ec sql.NullInt64
-		if err := rows.Scan(&it.ID, &it.TurnID, &it.AgentID, &it.ItemSeq, &it.Kind, &tn, &ec, &it.ContentText, &raw, &it.CreatedAt); err != nil {
+		if err := rows.Scan(&it.ID, &it.TurnID, &it.AgentID, &it.ItemSeq, &it.Kind, &tn, &ec, &it.ContentText, &it.CreatedAt); err != nil {
 			return nil, err
 		}
 		it.ToolName = tn.String
-		it.RawJSON = raw.String
 		if ec.Valid {
 			v := int(ec.Int64)
 			it.ExitCode = &v
