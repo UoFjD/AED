@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,34 +44,23 @@ func (e *acpRPCError) Error() string {
 	return fmt.Sprintf("acp %s error (%d): %s", e.method, e.code, e.message)
 }
 
-const (
-	rpcMethodNotFound   = -32601
-	rpcResourceNotFound = -32002
-	rpcInternalError    = -32603
-)
-
-var explicitSessionNotFound = regexp.MustCompile(`(?i)\b(?:unknown session|no such session|session(?:\s+id)?\s+(?:not found|does not exist|doesn't exist)|session\s+[a-z0-9_.:-]*\d[a-z0-9_.:-]*\s+(?:not found|does not exist|doesn't exist))\b`)
+const rpcMethodNotFound = -32601
 
 func isUnsupportedRPCMethod(err error) bool {
 	var re *acpRPCError
 	return errors.As(err, &re) && re.code == rpcMethodNotFound
 }
 
-// isSessionAbsent is deliberately narrow: a dedicated ResourceNotFound code, or
-// an explicit "session ... not found/does not exist" message. Auth, internal
-// errors and transport failures stay retryable and never discard the ID.
+// ResourceNotFound can also refer to an MCP server. Only discard a
+// persisted session on an explicit session lookup failure.
 func isSessionAbsent(err error) bool {
 	var re *acpRPCError
-	if !errors.As(err, &re) {
+	if !errors.As(err, &re) || re.code != -32002 {
 		return false
 	}
-	if re.code == rpcResourceNotFound {
-		return true
-	}
-	if re.code == rpcMethodNotFound || re.code == rpcInternalError || re.code == -32001 {
-		return false
-	}
-	return explicitSessionNotFound.MatchString(strings.TrimSpace(re.message))
+	msg := strings.ToLower(strings.TrimSpace(re.message))
+	return strings.HasPrefix(msg, "unknown session") || strings.HasPrefix(msg, "no such session") ||
+		(strings.HasPrefix(msg, "session ") && (strings.Contains(msg, "not found") || strings.Contains(msg, "does not exist")))
 }
 
 type acpCapabilities struct {

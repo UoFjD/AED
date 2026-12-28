@@ -71,6 +71,8 @@ func TestSessionRecoveryHelperProcess(t *testing.T) {
 			case "exit_load":
 				logf("exit")
 				os.Exit(1)
+			case "resource_load":
+				apiErr(req.ID, -32002, "MCP server not found")
 			case "notfound_load":
 				apiErr(req.ID, -32002, "Session not found")
 			default:
@@ -174,7 +176,7 @@ func waitForLog(t *testing.T, readLog func() []string, want string) {
 // persisted session ID, close the failed process, not create a new session, and
 // report a concise failure stage.
 func TestACPSessionRecoveryRetainsPersistedSessionOnTemporaryErrors(t *testing.T) {
-	for _, scenario := range []string{"auth_load", "internal_load", "exit_load"} {
+	for _, scenario := range []string{"auth_load", "internal_load", "exit_load", "resource_load"} {
 		t.Run(scenario, func(t *testing.T) {
 			pool, st, _, readLog := newRecoveryTestPool(t, scenario)
 			ctx := context.Background()
