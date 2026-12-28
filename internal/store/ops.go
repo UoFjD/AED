@@ -191,6 +191,31 @@ func (s *Store) ListActiveChildren(ctx context.Context, parentID string) ([]Agen
 	return out, rows.Err()
 }
 
+// AdjustStaticTurnLimits applies configuration deltas to effective limits.
+// Assigning the new absolute limit here would credit allocated child turns twice.
+func (s *Store) AdjustStaticTurnLimits(ctx context.Context, deltas map[string]int) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for id, delta := range deltas {
+		res, err := tx.ExecContext(ctx, `UPDATE agents SET max_turns=max_turns+?
+    WHERE id=? AND parent_id IS NULL AND max_turns+? >= 0`, delta, id, delta)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return fmt.Errorf("cannot adjust max_turns for %q: missing static agent or limit below child allocation", id)
+		}
+	}
+	return tx.Commit()
+}
+
 // AllocateTurns atomically deducts amount from agent's max_turns iff (max_turns - turns_used) >= amount.
 func (s *Store) AllocateTurns(ctx context.Context, agentID string, amount int) error {
 	if amount <= 0 {
@@ -1047,7 +1072,7 @@ func (s *Store) DeadlockCandidates(ctx context.Context) (ids []string, hasWaits 
 	rows, err := s.rdb.QueryContext(ctx, `
 		WITH waiting AS (
 			SELECT w.agent_id FROM waits w JOIN agents a ON a.id=w.agent_id
-			WHERE w.status='armed' AND a.state NOT IN ('fault','stopped')
+			WHERE w.status='armed' AND a.state NOT IN ('fault','stopped') AND a.turns_used < a.max_turns
 		)
 		SELECT o.id, EXISTS(SELECT 1 FROM waiting),
 		       COALESCE(a.state='idle',0) AND o.assignee NOT IN (SELECT agent_id FROM waiting)
@@ -1433,10 +1458,17 @@ func (s *Store) CommitWakeTurn(ctx context.Context, p WakeCommitParams) (*Turn, 
 	now := nowMS()
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO turns(agent_id, trigger_seqs_json, inherited_ttl, status, wake_type, wait_id, human_prompt, git_start_json, started_at)
-		VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
-		p.AgentID, string(trigJSON), p.InheritedTTL, nullStr(p.WakeType), nullStr(p.WaitID), nullStr(p.HumanPrompt), marshalAnchor(p.GitStart), now)
+		SELECT id, ?, ?, 'pending', ?, ?, ?, ?, ? FROM agents
+		WHERE id = ? AND turns_used < max_turns`,
+		string(trigJSON), p.InheritedTTL, nullStr(p.WakeType), nullStr(p.WaitID), nullStr(p.HumanPrompt), marshalAnchor(p.GitStart), now, p.AgentID)
 	if err != nil {
 		return nil, err
+	}
+	// A live reduction can race evaluation. Roll back the cursor and wait too.
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if n == 0 {
+		return nil, fmt.Errorf("[EQUOTA] agent %q exhausted max_turns", p.AgentID)
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
