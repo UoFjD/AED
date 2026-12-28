@@ -334,7 +334,8 @@ CREATE INDEX idx_file_touches_path ON file_touches(file_path, turn_id DESC);
   - `aed://slot` 与 `aed://slot/<key>`：列出所有槽位摘要，或读取指定槽位的完整 `version + content_json`。
   - `aed://obligation` 与 `aed://obligation/<id>`：支持 `?status=open&assignee=self` 过滤。
   - `aed://bus/<topic_filter>`：按 `since_seq` 回放历史事件流（使用 `+` / `#` 匹配）。
-  - `aed://transcript/<agent_id>` 与 `aed://transcript/<agent_id>/turn/<turn_id>`：若传 `query` 则走 `transcript_fts` 全文检索并返回匹配片段及所在 `turn_id`；否则返回指定 Turn 的结构化步骤列表（单次返回自动截断超长单条 `tool_result` 至 `4 KiB`，支持 `?item_id=<id>&full=true` 精确展开）。
+  - `aed://transcript/<agent_id>` 列出最近轮次，追加 `/turn/<turn_id>` 查看该轮条目。指定 `query` 时在对应范围内先过滤再分页，返回 FTS5 匹配片段。默认结果省略 `raw_json`，整个工具结果 JSON 最多 8192 字节，不含传输封装。预览可能截断，`has_more=true` 时保留原查询并在 URI 中使用 `?before_id=<next_before_id>` 继续读取更早的记录。轮次内条目在页内按 ID 升序展示。
+  - 需要原始证据时，在指定轮次 URI 后追加 `?item_id=<id>&full=true`，不要同时传 `query`。显式整轮 `?full=true` 仍可用，全文不受默认预算限制，上游客户端可能截断或转存。
   - `aed://files/<relative_path>`：查询 `file_touches` 索引，返回最近修改或读取过该文件的 `(agent_id, turn_id, op, timestamp)`。
 
 ### 5.5 `aed_slot`
