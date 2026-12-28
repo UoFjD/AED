@@ -252,7 +252,30 @@ func (s *Server) toolSlot(ctx context.Context, ag *store.Agent, raw json.RawMess
 	}
 
 	turnID, nextTTL, _ := s.currentTurnTTLAndID(ag.ID)
-	sl, diff, err := s.store.UpsertSlotCAS(ctx, in.Key, in.ExpectedVersion, string(in.Value), in.Summary, "agent:"+ag.ID, turnID)
+
+	cur, err := s.store.GetSlot(ctx, in.Key)
+	oldJSON := "{}"
+	if err == nil {
+		oldJSON = cur.ContentJSON
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	diff := store.ComputeSlotDiff(oldJSON, string(in.Value))
+	evPayload, _ := json.Marshal(map[string]any{
+		"key":        in.Key,
+		"version":    in.ExpectedVersion + 1,
+		"summary":    in.Summary,
+		"updated_by": "agent:" + ag.ID,
+		"diff":       diff,
+	})
+	sl, slDiff, _, err := s.hub.UpsertSlotCAS(ctx, in.Key, in.ExpectedVersion, string(in.Value), in.Summary, "agent:"+ag.ID, turnID, hub.IngressRequest{
+		Topic:           "bus/slot/" + in.Key + "/updated",
+		Sender:          "agent:" + ag.ID,
+		CallerAgentID:   ag.ID,
+		CausationTurnID: turnID,
+		GroundingTTL:    &nextTTL,
+		PayloadJSON:     string(evPayload),
+	})
 	if errors.Is(err, store.ErrCASConflict) {
 		curJSON, _ := json.Marshal(sl)
 		return nil, fmt.Errorf("[ECAS_CONFLICT] slot %q expected_version=%d conflict; current=%s", in.Key, in.ExpectedVersion, string(curJSON))
@@ -261,30 +284,10 @@ func (s *Server) toolSlot(ctx context.Context, ag *store.Agent, raw json.RawMess
 		return nil, err
 	}
 
-	// Publish retained snapshot to sys/slot/<key> & event to bus/slot/<key>/updated
-	snapBytes, _ := json.Marshal(sl)
-	_ = s.hub.PublishRetained("sys/slot/"+sl.Key, snapBytes)
-
-	evPayload, _ := json.Marshal(map[string]any{
-		"key":        sl.Key,
-		"version":    sl.Version,
-		"summary":    sl.Summary,
-		"updated_by": sl.UpdatedBy,
-		"diff":       diff,
-	})
-	_, _ = s.hub.Ingress(ctx, hub.IngressRequest{
-		Topic:           "bus/slot/" + sl.Key + "/updated",
-		Sender:          "agent:" + ag.ID,
-		CallerAgentID:   ag.ID,
-		CausationTurnID: turnID,
-		GroundingTTL:    &nextTTL,
-		PayloadJSON:     string(evPayload),
-	})
-
 	return map[string]any{
 		"key":     sl.Key,
 		"version": sl.Version,
-		"diff":    diff,
+		"diff":    slDiff,
 	}, nil
 }
 
@@ -331,23 +334,6 @@ func (s *Server) toolObligation(ctx context.Context, ag *store.Agent, raw json.R
 			effTarget = in.Assignee
 		}
 
-		// Persist obligation row BEFORE broadcasting event so woken consumers never race a missing row.
-		seqHint, _ := s.store.LatestSeq(ctx)
-		if err := s.store.OpenObligation(ctx, store.Obligation{
-			ID:              id,
-			ParentID:        in.ParentID,
-			Issuer:          ag.ID,
-			Assignee:        in.Assignee,
-			Title:           in.Title,
-			SpecJSON:        specStr,
-			RequireCleanGit: reqClean,
-			Status:          "open",
-			CreatedSeq:      seqHint + 1,
-			UpdatedSeq:      seqHint + 1,
-		}); err != nil {
-			return nil, err
-		}
-
 		openPayload := map[string]any{
 			"id":                id,
 			"action":            "open",
@@ -365,7 +351,7 @@ func (s *Server) toolObligation(ctx context.Context, ag *store.Agent, raw json.R
 			}
 		}
 		evPayload, _ := json.Marshal(openPayload)
-		res, err := s.hub.Ingress(ctx, hub.IngressRequest{
+		req := hub.IngressRequest{
 			Topic:           "sys/obligation/" + id,
 			EffectiveTarget: effTarget,
 			Sender:          "agent:" + ag.ID,
@@ -373,10 +359,8 @@ func (s *Server) toolObligation(ctx context.Context, ag *store.Agent, raw json.R
 			CausationTurnID: turnID,
 			GroundingTTL:    &nextTTL,
 			PayloadJSON:     string(evPayload),
-		})
-		if err != nil {
-			return nil, err
 		}
+		var extReq *hub.IngressRequest
 		// If assigned to an external worker group, also publish to bus/obligation/ext/<group>
 		if strings.HasPrefix(in.Assignee, "ext:") {
 			grp := strings.TrimPrefix(in.Assignee, "ext:")
@@ -386,14 +370,27 @@ func (s *Server) toolObligation(ctx context.Context, ag *store.Agent, raw json.R
 				"title":  in.Title,
 				"spec":   json.RawMessage(specStr),
 			})
-			_, _ = s.hub.Ingress(ctx, hub.IngressRequest{
+			extReq = &hub.IngressRequest{
 				Topic:           "bus/obligation/ext/" + grp,
 				Sender:          "agent:" + ag.ID,
 				CallerAgentID:   ag.ID,
 				CausationTurnID: turnID,
 				GroundingTTL:    &nextTTL,
 				PayloadJSON:     string(extPayload),
-			})
+			}
+		}
+		_, res, err := s.hub.OpenObligation(ctx, store.Obligation{
+			ID:              id,
+			ParentID:        in.ParentID,
+			Issuer:          ag.ID,
+			Assignee:        in.Assignee,
+			Title:           in.Title,
+			SpecJSON:        specStr,
+			RequireCleanGit: reqClean,
+			Status:          "open",
+		}, req, extReq)
+		if err != nil {
+			return nil, err
 		}
 		return map[string]any{"id": id, "status": "open", "seq": res.Event.Seq}, nil
 	}
@@ -492,13 +489,6 @@ func (s *Server) toolObligation(ctx context.Context, ag *store.Agent, raw json.R
 		effTarget = obl.Issuer
 	}
 
-	// Persist transition BEFORE calling hub.Ingress so Reconcile / aed_await sees committed terminal status!
-	seqHint, _ := s.store.LatestSeq(ctx)
-	updated, err := s.store.TransitionObligation(ctx, obl.ID, newStatus, resStr, resolvedGit, seqHint+1)
-	if err != nil {
-		return nil, err
-	}
-
 	evPayload, _ := json.Marshal(map[string]any{
 		"id":           obl.ID,
 		"action":       in.Action,
@@ -509,7 +499,7 @@ func (s *Server) toolObligation(ctx context.Context, ag *store.Agent, raw json.R
 		"result":       json.RawMessage(fallbackJSON(resStr)),
 		"resolved_git": resolvedGit,
 	})
-	_, err = s.hub.Ingress(ctx, hub.IngressRequest{
+	updated, _, err := s.hub.TransitionObligation(ctx, obl.ID, obl.Status, newStatus, resStr, resolvedGit, hub.IngressRequest{
 		Topic:           "sys/obligation/" + obl.ID,
 		EffectiveTarget: effTarget,
 		Sender:          "agent:" + ag.ID,

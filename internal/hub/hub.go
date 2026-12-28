@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -306,6 +307,68 @@ func (h *Hub) IngressAndArmWait(ctx context.Context, req IngressRequest, w store
 	}
 	h.finishIngress(*inserted, req, forwardMasterTopic, false)
 	return &IngressResult{Event: *inserted}, armedAt, nil
+}
+
+// OpenObligation atomically persists the obligation row and its event(s) in one
+// SQLite transaction, broadcasting and notifying only after commit.
+func (h *Hub) OpenObligation(ctx context.Context, o store.Obligation, req IngressRequest, extReq *IngressRequest) (*store.Obligation, *IngressResult, error) {
+	ev, forwardMasterTopic, err := h.prepareIngress(ctx, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	events := []store.Event{ev}
+	reqs := []IngressRequest{req}
+	forwards := []string{forwardMasterTopic}
+	if extReq != nil {
+		extEv, extForward, err := h.prepareIngress(ctx, *extReq)
+		if err != nil {
+			return nil, nil, err
+		}
+		events = append(events, extEv)
+		reqs = append(reqs, *extReq)
+		forwards = append(forwards, extForward)
+	}
+	obl, inserted, err := h.store.OpenObligationWithEvents(ctx, o, events)
+	if err != nil {
+		return nil, nil, fmt.Errorf("persist obligation and events: %w", err)
+	}
+	for i, insertedEv := range inserted {
+		h.finishIngress(*insertedEv, reqs[i], forwards[i], false)
+	}
+	return obl, &IngressResult{Event: *inserted[0]}, nil
+}
+
+// TransitionObligation atomically guards the obligation transition and persists
+// its event in one SQLite transaction, broadcasting and notifying after commit.
+func (h *Hub) TransitionObligation(ctx context.Context, id, expectedStatus, newStatus, resultJSON string, resolvedGit *store.GitAnchor, req IngressRequest) (*store.Obligation, *IngressResult, error) {
+	ev, forwardMasterTopic, err := h.prepareIngress(ctx, req)
+	if err != nil {
+		return nil, nil, err
+	}
+	obl, inserted, err := h.store.TransitionObligationWithEvent(ctx, id, expectedStatus, newStatus, resultJSON, resolvedGit, ev)
+	if err != nil {
+		return nil, nil, fmt.Errorf("persist obligation transition and event: %w", err)
+	}
+	h.finishIngress(*inserted, req, forwardMasterTopic, false)
+	return obl, &IngressResult{Event: *inserted}, nil
+}
+
+// UpsertSlotCAS atomically applies the slot CAS and persists its updated event
+// in one SQLite transaction; retained snapshot and broadcast/notify happen only
+// after commit.
+func (h *Hub) UpsertSlotCAS(ctx context.Context, key string, expectedVersion int, contentJSON, summary, updatedBy string, turnID *int64, req IngressRequest) (*store.Slot, store.SlotDiff, *IngressResult, error) {
+	ev, forwardMasterTopic, err := h.prepareIngress(ctx, req)
+	if err != nil {
+		return nil, store.SlotDiff{}, nil, err
+	}
+	sl, diff, inserted, err := h.store.UpsertSlotCASWithEvent(ctx, key, expectedVersion, contentJSON, summary, updatedBy, turnID, ev)
+	if err != nil {
+		return sl, diff, nil, fmt.Errorf("persist slot and event: %w", err)
+	}
+	snapBytes, _ := json.Marshal(sl)
+	_ = h.PublishRetained("sys/slot/"+sl.Key, snapBytes)
+	h.finishIngress(*inserted, req, forwardMasterTopic, false)
+	return sl, diff, &IngressResult{Event: *inserted}, nil
 }
 
 func (h *Hub) inject(topic string, payload []byte, retain bool, userProps []packets.UserProperty) error {

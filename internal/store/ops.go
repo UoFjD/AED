@@ -660,7 +660,7 @@ func (s *Store) CancelWaitsForAgent(ctx context.Context, agentID string) error {
 
 // --- Slots (CAS) ---
 
-func computeSlotDiff(oldJSON, newJSON string) SlotDiff {
+func ComputeSlotDiff(oldJSON, newJSON string) SlotDiff {
 	var oldM, newM map[string]any
 	_ = json.Unmarshal([]byte(oldJSON), &oldM)
 	_ = json.Unmarshal([]byte(newJSON), &newM)
@@ -684,18 +684,10 @@ func computeSlotDiff(oldJSON, newJSON string) SlotDiff {
 	return d
 }
 
-func (s *Store) UpsertSlotCAS(ctx context.Context, key string, expectedVersion int, contentJSON, summary, updatedBy string, turnID *int64) (*Slot, SlotDiff, error) {
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
-	tx, err := s.wdb.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, SlotDiff{}, err
-	}
-	defer tx.Rollback()
-
+func upsertSlotCAS(ctx context.Context, tx *sql.Tx, key string, expectedVersion int, contentJSON, summary, updatedBy string, turnID *int64) (*Slot, SlotDiff, error) {
 	var cur Slot
 	var curTurn sql.NullInt64
-	err = tx.QueryRowContext(ctx,
+	err := tx.QueryRowContext(ctx,
 		`SELECT key, version, content_json, summary, updated_by, updated_turn_id, updated_at FROM slots WHERE key = ?`, key).
 		Scan(&cur.Key, &cur.Version, &cur.ContentJSON, &cur.Summary, &cur.UpdatedBy, &curTurn, &cur.UpdatedAt)
 	if err == sql.ErrNoRows {
@@ -709,10 +701,7 @@ func (s *Store) UpsertSlotCAS(ctx context.Context, key string, expectedVersion i
 		if err != nil {
 			return nil, SlotDiff{}, err
 		}
-		if err := tx.Commit(); err != nil {
-			return nil, SlotDiff{}, err
-		}
-		diff := computeSlotDiff("{}", contentJSON)
+		diff := ComputeSlotDiff("{}", contentJSON)
 		return &Slot{
 			Key: key, Version: 1, ContentJSON: contentJSON, Summary: summary,
 			UpdatedBy: updatedBy, UpdatedTurnID: turnID, UpdatedAt: now,
@@ -734,14 +723,53 @@ func (s *Store) UpsertSlotCAS(ctx context.Context, key string, expectedVersion i
 	if err != nil {
 		return nil, SlotDiff{}, err
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, SlotDiff{}, err
-	}
-	diff := computeSlotDiff(cur.ContentJSON, contentJSON)
+	diff := ComputeSlotDiff(cur.ContentJSON, contentJSON)
 	return &Slot{
 		Key: key, Version: nextVer, ContentJSON: contentJSON, Summary: summary,
 		UpdatedBy: updatedBy, UpdatedTurnID: turnID, UpdatedAt: now,
 	}, diff, nil
+}
+
+func (s *Store) UpsertSlotCAS(ctx context.Context, key string, expectedVersion int, contentJSON, summary, updatedBy string, turnID *int64) (*Slot, SlotDiff, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, SlotDiff{}, err
+	}
+	defer tx.Rollback()
+	sl, diff, err := upsertSlotCAS(ctx, tx, key, expectedVersion, contentJSON, summary, updatedBy, turnID)
+	if err != nil {
+		return sl, diff, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, SlotDiff{}, err
+	}
+	return sl, diff, nil
+}
+
+// UpsertSlotCASWithEvent atomically applies the slot CAS and inserts its
+// updated event in one transaction. Neither change commits on failure.
+func (s *Store) UpsertSlotCASWithEvent(ctx context.Context, key string, expectedVersion int, contentJSON, summary, updatedBy string, turnID *int64, e Event) (*Slot, SlotDiff, *Event, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, SlotDiff{}, nil, err
+	}
+	defer tx.Rollback()
+	sl, diff, err := upsertSlotCAS(ctx, tx, key, expectedVersion, contentJSON, summary, updatedBy, turnID)
+	if err != nil {
+		return sl, diff, nil, err
+	}
+	ev, err := insertFencedEvent(ctx, tx, e, "", "")
+	if err != nil {
+		return nil, SlotDiff{}, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, SlotDiff{}, nil, err
+	}
+	return sl, diff, ev, nil
 }
 
 func (s *Store) GetSlot(ctx context.Context, key string) (*Slot, error) {
@@ -782,9 +810,7 @@ func (s *Store) ListSlots(ctx context.Context) ([]Slot, error) {
 
 // --- Obligations ---
 
-func (s *Store) OpenObligation(ctx context.Context, o Obligation) error {
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
+func insertObligation(ctx context.Context, ex sqlExecer, o Obligation) error {
 	reqClean := 0
 	if o.RequireCleanGit {
 		reqClean = 1
@@ -795,7 +821,7 @@ func (s *Store) OpenObligation(ctx context.Context, o Obligation) error {
 	if o.Status == "" {
 		o.Status = "open"
 	}
-	_, err := s.wdb.ExecContext(ctx, `
+	_, err := ex.ExecContext(ctx, `
 		INSERT INTO obligations(
 			id, parent_id, issuer, assignee, title, spec_json,
 			require_clean_git, status, result_json, resolved_git_json, created_seq, updated_seq
@@ -807,27 +833,129 @@ func (s *Store) OpenObligation(ctx context.Context, o Obligation) error {
 	return err
 }
 
+func (s *Store) OpenObligation(ctx context.Context, o Obligation) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return insertObligation(ctx, s.wdb, o)
+}
+
+// OpenObligationWithEvents atomically inserts the obligation row and all of its
+// events in one transaction. The row records the primary event's real seq.
+func (s *Store) OpenObligationWithEvents(ctx context.Context, o Obligation, events []Event) (*Obligation, []*Event, error) {
+	if len(events) == 0 {
+		return nil, nil, fmt.Errorf("[EINVAL] open obligation requires at least one event")
+	}
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+	inserted := make([]*Event, 0, len(events))
+	for i := range events {
+		ev, err := insertFencedEvent(ctx, tx, events[i], "", "")
+		if err != nil {
+			return nil, nil, err
+		}
+		inserted = append(inserted, ev)
+	}
+	o.CreatedSeq = inserted[0].Seq
+	o.UpdatedSeq = inserted[0].Seq
+	if err := insertObligation(ctx, tx, o); err != nil {
+		return nil, nil, err
+	}
+	obl, err := getObligation(ctx, tx, o.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return obl, inserted, nil
+}
+
+func transitionObligation(ctx context.Context, ex sqlExecer, id string, expectedStatus *string, newStatus, resultJSON string, resolvedGit *GitAnchor, updatedSeq int64) (int64, error) {
+	var res sql.Result
+	var err error
+	if expectedStatus == nil {
+		res, err = ex.ExecContext(ctx, `
+			UPDATE obligations
+			SET status = ?, result_json = COALESCE(NULLIF(?, ''), result_json),
+			    resolved_git_json = COALESCE(?, resolved_git_json), updated_seq = ?
+			WHERE id = ?`,
+			newStatus, resultJSON, marshalAnchor(resolvedGit), updatedSeq, id)
+	} else {
+		res, err = ex.ExecContext(ctx, `
+			UPDATE obligations
+			SET status = ?, result_json = COALESCE(NULLIF(?, ''), result_json),
+			    resolved_git_json = COALESCE(?, resolved_git_json), updated_seq = ?
+			WHERE id = ? AND status = ?`,
+			newStatus, resultJSON, marshalAnchor(resolvedGit), updatedSeq, id, *expectedStatus)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 func (s *Store) TransitionObligation(ctx context.Context, id, newStatus, resultJSON string, resolvedGit *GitAnchor, updatedSeq int64) (*Obligation, error) {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	res, err := s.wdb.ExecContext(ctx, `
-		UPDATE obligations
-		SET status = ?, result_json = COALESCE(NULLIF(?, ''), result_json),
-		    resolved_git_json = COALESCE(?, resolved_git_json), updated_seq = ?
-		WHERE id = ?`,
-		newStatus, resultJSON, marshalAnchor(resolvedGit), updatedSeq, id)
+	n, err := transitionObligation(ctx, s.wdb, id, nil, newStatus, resultJSON, resolvedGit, updatedSeq)
 	if err != nil {
 		return nil, err
 	}
-	n, _ := res.RowsAffected()
 	if n == 0 {
 		return nil, ErrNotFound
 	}
 	return s.getObligationLocked(ctx, id)
 }
 
-func (s *Store) getObligationLocked(ctx context.Context, id string) (*Obligation, error) {
-	row := s.wdb.QueryRowContext(ctx, `
+// TransitionObligationWithEvent atomically guards the status transition in SQL
+// and inserts its event in one transaction. The row records the event's real seq.
+func (s *Store) TransitionObligationWithEvent(ctx context.Context, id, expectedStatus, newStatus, resultJSON string, resolvedGit *GitAnchor, e Event) (*Obligation, *Event, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+	ev, err := insertFencedEvent(ctx, tx, e, "", "")
+	if err != nil {
+		return nil, nil, err
+	}
+	n, err := transitionObligation(ctx, tx, id, &expectedStatus, newStatus, resultJSON, resolvedGit, ev.Seq)
+	if err != nil {
+		return nil, nil, err
+	}
+	if n == 0 {
+		cur, curErr := getObligation(ctx, tx, id)
+		if curErr == ErrNotFound {
+			return nil, nil, ErrNotFound
+		}
+		if curErr != nil {
+			return nil, nil, curErr
+		}
+		return nil, nil, fmt.Errorf("[EINVAL] cannot transition obligation %q from stale status %q (current %q)", id, expectedStatus, cur.Status)
+	}
+	obl, err := getObligation(ctx, tx, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return obl, ev, nil
+}
+
+type sqlQueryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func getObligation(ctx context.Context, q sqlQueryer, id string) (*Obligation, error) {
+	row := q.QueryRowContext(ctx, `
 		SELECT id, parent_id, issuer, assignee, title, spec_json, require_clean_git, status, result_json, resolved_git_json, created_seq, updated_seq
 		FROM obligations WHERE id = ?`, id)
 	o, err := scanObligation(row)
@@ -835,6 +963,10 @@ func (s *Store) getObligationLocked(ctx context.Context, id string) (*Obligation
 		return nil, ErrNotFound
 	}
 	return &o, err
+}
+
+func (s *Store) getObligationLocked(ctx context.Context, id string) (*Obligation, error) {
+	return getObligation(ctx, s.wdb, id)
 }
 
 func scanObligation(sc interface{ Scan(...any) error }) (Obligation, error) {
