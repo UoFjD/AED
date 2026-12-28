@@ -1580,6 +1580,14 @@ func (s *Store) GetTranscriptItemByID(ctx context.Context, itemID int64) (*Trans
 }
 
 func (s *Store) SearchTranscript(ctx context.Context, agentID, query string, limit int) ([]TranscriptItem, error) {
+	return s.searchTranscript(ctx, agentID, nil, query, limit)
+}
+
+func (s *Store) SearchTranscriptTurn(ctx context.Context, agentID string, turnID int64, query string, limit int) ([]TranscriptItem, error) {
+	return s.searchTranscript(ctx, agentID, &turnID, query, limit)
+}
+
+func (s *Store) searchTranscript(ctx context.Context, agentID string, turnID *int64, query string, limit int) ([]TranscriptItem, error) {
 	if limit <= 0 {
 		limit = 20
 	}
@@ -1597,6 +1605,10 @@ func (s *Store) SearchTranscript(ctx context.Context, agentID, query string, lim
 	if agentID != "" && agentID != "*" {
 		q += ` AND ti.agent_id = ?`
 		args = append(args, agentID)
+	}
+	if turnID != nil {
+		q += ` AND ti.turn_id = ?`
+		args = append(args, *turnID)
 	}
 	q += ` ORDER BY ti.id DESC LIMIT ?`
 	args = append(args, limit)
