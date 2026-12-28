@@ -91,13 +91,14 @@ func (s *Store) UpsertAgent(ctx context.Context, a Agent) error {
 			capabilities_json = excluded.capabilities_json,
 			-- A configured budget includes turns spent by previous dynamic
 			-- descendants. Old allocations themselves cease on full restart.
-			max_turns = MAX(0, excluded.max_turns - (
+			-- Keep any deficit until the next increase or child refund.
+			max_turns = excluded.max_turns - (
 				WITH RECURSIVE children(id, used) AS (
 					SELECT id, turns_used FROM agents WHERE parent_id = excluded.id
 					UNION ALL
 					SELECT a.id, a.turns_used FROM agents a JOIN children c ON a.parent_id = c.id
 				) SELECT COALESCE(SUM(used), 0) FROM children
-			)),
+			),
 			expires_at = excluded.expires_at
 	`,
 		a.ID, nullStr(a.ParentID), a.Preset, a.Host, a.WorktreeMode, a.WorktreePath,
@@ -123,6 +124,8 @@ func scanAgent(sc interface{ Scan(...any) error }) (Agent, error) {
 	if err != nil {
 		return Agent{}, err
 	}
+	// A configured limit can be lower than existing child allocations.
+	a.MaxTurns = max(0, a.MaxTurns)
 	a.ParentID = parentID.String
 	a.GitBranch = gitBranch.String
 	a.ACPSessionID = sessID.String
@@ -203,14 +206,14 @@ func (s *Store) AdjustStaticTurnLimits(ctx context.Context, deltas map[string]in
 	defer tx.Rollback()
 	for id, delta := range deltas {
 		res, err := tx.ExecContext(ctx, `UPDATE agents SET max_turns=max_turns+?
-    WHERE id=? AND parent_id IS NULL AND max_turns+? >= 0`, delta, id, delta)
+			WHERE id=? AND parent_id IS NULL`, delta, id)
 		if err != nil {
 			return err
 		}
 		if n, err := res.RowsAffected(); err != nil {
 			return err
 		} else if n != 1 {
-			return fmt.Errorf("cannot adjust max_turns for %q: missing static agent or limit below child allocation", id)
+			return fmt.Errorf("cannot adjust max_turns for %q: not a static agent", id)
 		}
 	}
 	return tx.Commit()

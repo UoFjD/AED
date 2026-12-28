@@ -1,8 +1,9 @@
 package store_test
 
 import (
-	"github.com/aed-runtime/aed/internal/store"
 	"testing"
+
+	"github.com/aed-runtime/aed/internal/store"
 )
 
 func TestWakeCannotConsumeEventsAfterCapReduced(t *testing.T) {
@@ -58,5 +59,27 @@ func TestStaticLimitsPreserveAllocationAndRollBackTogether(t *testing.T) {
 		if err != nil || a.MaxTurns != want[1] || a.TurnsUsed != want[0] {
 			t.Fatalf("%s: %+v %v", id, a, err)
 		}
+	}
+}
+
+// A restart with a smaller budget must not forget past child spend when
+// a later online increase crosses that spend.
+func TestRenewalAfterDescendantsSpentMoreThanNewLimit(t *testing.T) {
+	ctx, st := t.Context(), openTestStore(t)
+	for _, a := range []store.Agent{
+		{ID: "arch", State: "idle", MaxTurns: 10},
+		{ID: "dyn", ParentID: "arch", State: "stopped", MaxTurns: 5, TurnsUsed: 5},
+		{ID: "arch", State: "idle", MaxTurns: 3},
+	} {
+		if err := st.UpsertAgent(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.AdjustStaticTurnLimits(ctx, map[string]int{"arch": 3}); err != nil {
+		t.Fatal(err)
+	}
+	a, err := st.GetAgent(ctx, "arch")
+	if err != nil || a.MaxTurns != 1 {
+		t.Fatalf("configured 6 minus child spend 5: %+v %v", a, err)
 	}
 }
