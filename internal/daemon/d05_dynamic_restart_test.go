@@ -43,11 +43,14 @@ func TestD05DaemonRestartSuspendsPersistedDynamicAgentOnce(t *testing.T) {
 	// child with a budget of 2 turns: parent 200 -> 198, child used 1 turn.
 	if err := st.UpsertAgent(ctx, store.Agent{
 		ID: "arch", Preset: "mock", Host: "local", WorktreeMode: "shared", WorktreePath: ws,
-		State: "stopped", MaxTurns: 200,
+		State: "idle", MaxTurns: 200,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.AllocateTurns(ctx, "arch", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateAgentState(ctx, "arch", "stopped"); err != nil {
 		t.Fatal(err)
 	}
 	wtPath := filepath.Join(paths.WorktreesDir, "dyn")
@@ -61,7 +64,7 @@ func TestD05DaemonRestartSuspendsPersistedDynamicAgentOnce(t *testing.T) {
 	if err := st.UpsertAgent(ctx, store.Agent{
 		ID: "dyn", ParentID: "arch", Preset: "mock", Host: "local",
 		WorktreeMode: "isolated", WorktreePath: wtPath, GitBranch: "aed/dyn",
-		State: "idle", MaxTurns: 2, TurnsUsed: 1,
+		State: "idle", MaxTurns: 2, TurnsUsed: 0,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +85,7 @@ func TestD05DaemonRestartSuspendsPersistedDynamicAgentOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.EndTurn(ctx, turn.ID, nil, 1, 0, 2, "end_turn"); err != nil {
+	if _, err := st.EndTurn(ctx, turn.ID, nil, 1, 0, 2, "end_turn"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.AppendTranscript(ctx, store.TranscriptItem{

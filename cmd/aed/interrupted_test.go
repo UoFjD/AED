@@ -87,7 +87,7 @@ capabilities = ["inspect:*"]
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.EndTurn(ctx, completed.ID, nil, 0, 0, 0, "end_turn"); err != nil {
+	if _, err := st.EndTurn(ctx, completed.ID, nil, 0, 0, 0, "end_turn"); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {

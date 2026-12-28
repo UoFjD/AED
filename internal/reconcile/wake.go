@@ -3,7 +3,7 @@ package reconcile
 import (
 	"context"
 	"encoding/json"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/aed-runtime/aed/internal/config"
@@ -176,16 +176,6 @@ func (r *Reconciler) evalWaitPredicate(ctx context.Context, w store.Wait, now in
 	if err != nil {
 		return false, nil, false
 	}
-	if deadlinePassed {
-		eligible := sinceEvs[:0]
-		for _, ev := range sinceEvs {
-			if ev.CreatedAt <= cutoff {
-				eligible = append(eligible, ev)
-			}
-		}
-		sinceEvs = eligible
-	}
-
 	notMatched := func() (bool, []store.Event, bool) {
 		if deadlinePassed {
 			return true, nil, true
@@ -193,52 +183,43 @@ func (r *Reconciler) evalWaitPredicate(ctx context.Context, w store.Wait, now in
 		return false, nil, false
 	}
 
-	seenSeq := map[int64]bool{}
+	// Store returns unique events ordered by sequence. A hit may satisfy
+	// several clauses, but contributes only once. Obligation evidence does
+	// not require positive TTL; ordinary topic triggers do.
+	anyHit := !hasAny
+	allHit := make([]bool, len(w.AllFilters))
 	var collected []store.Event
-	addEv := func(ev store.Event) {
-		if !seenSeq[ev.Seq] {
-			seenSeq[ev.Seq] = true
-			collected = append(collected, ev)
+	for _, ev := range sinceEvs {
+		if (deadlinePassed && ev.CreatedAt > cutoff) || ev.Sender == "agent:"+w.AgentID {
+			continue
 		}
-	}
-
-	// Clause 1: any_filters
-	if hasAny {
-		anyHit := false
-		for _, ev := range sinceEvs {
-			if ev.GroundingTTL <= 0 || ev.Sender == "agent:"+w.AgentID || isHumanACPInboxMasterEvent(ev) {
-				continue
+		hit := false
+		if hasObl {
+			if id, ok := strings.CutPrefix(ev.Topic, "sys/obligation/"); ok {
+				hit = slices.Contains(w.ObligationIDs, id)
 			}
-			for _, f := range w.AnyFilters {
-				if config.TopicMatch(f, ev.Topic) {
+		}
+		if ev.GroundingTTL > 0 && !isHumanACPInboxMasterEvent(ev) {
+			for _, filter := range w.AnyFilters {
+				if config.TopicMatch(filter, ev.Topic) {
+					hit = true
 					anyHit = true
-					addEv(ev)
 					break
 				}
 			}
+			for i, filter := range w.AllFilters {
+				if config.TopicMatch(filter, ev.Topic) {
+					hit = true
+					allHit[i] = true
+				}
+			}
 		}
-		if !anyHit {
-			return notMatched()
+		if hit {
+			collected = append(collected, ev)
 		}
 	}
-
-	// Clause 2: all_filters
-	if hasAll {
-		for _, f := range w.AllFilters {
-			fHit := false
-			for _, ev := range sinceEvs {
-				if ev.GroundingTTL <= 0 || ev.Sender == "agent:"+w.AgentID || isHumanACPInboxMasterEvent(ev) {
-					continue
-				}
-				if config.TopicMatch(f, ev.Topic) {
-					fHit = true
-					addEv(ev)
-				}
-			}
-			if !fHit {
-				return notMatched()
-			}
-		}
+	if !anyHit || slices.Contains(allHit, false) {
+		return notMatched()
 	}
 
 	// Clause 3: obligations all terminal
@@ -263,16 +244,8 @@ func (r *Reconciler) evalWaitPredicate(ctx context.Context, w store.Wait, now in
 					return notMatched()
 				}
 			}
-			// Collect corresponding obligation events from other actors (skip self-emitted open events)
-			for _, ev := range sinceEvs {
-				if ev.Topic == "sys/obligation/"+oid && ev.Sender != "agent:"+w.AgentID {
-					addEv(ev)
-				}
-			}
 		}
 	}
-
-	sort.Slice(collected, func(i, j int) bool { return collected[i].Seq < collected[j].Seq })
 	return true, collected, false
 }
 

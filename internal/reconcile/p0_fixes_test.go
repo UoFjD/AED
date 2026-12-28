@@ -26,7 +26,15 @@ func TestP02ReorientationAndP03PendingTurnCrashReplay(t *testing.T) {
 	ctx := context.Background()
 
 	// Simulate an agent with turns_used=3 whose session was rebuilt after restart
-	_ = st.AdjustAgentTurns(ctx, "arch", 3, 0, nil)
+	for range 3 {
+		tr, err := st.StartTurn(ctx, "arch", nil, 8, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = st.EndTurn(ctx, tr.ID, nil, 0, 0, 0, "end_turn"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	rec.SetRecoveryNotice("arch", 3)
 
 	// Simulate an atomic CommitWakeTurn persisted right before a daemon crash (status='pending')

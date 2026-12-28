@@ -43,6 +43,14 @@ func (s *Store) ApplyWatch(ctx context.Context, id string, add []config.Subscrip
 		return err
 	}
 	defer tx.Rollback()
+	if err := applyWatch(ctx, tx, id, add, remove, mask); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func applyWatch(ctx context.Context, tx *sql.Tx, id string, add []config.SubscriptionConfig, remove []string, mask *bool) error {
+	var err error
 	var seq int64
 	if len(add) > 0 {
 		if err = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq),0) FROM events`).Scan(&seq); err != nil {
@@ -72,7 +80,7 @@ func (s *Store) ApplyWatch(ctx context.Context, id string, add []config.Subscrip
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 type queryer interface {

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,11 +28,9 @@ type agentProc struct {
 	diag         *adapterDiagnostics
 	agentID      string
 	client       *acpClient
-	caps         acpCapabilities
+	config       config.AgentConfig
 	sessionID    string
 	worktreePath string
-	remoteSock   string
-	permMode     string
 	crashes      int
 	stopping     atomic.Bool
 }
@@ -52,7 +51,6 @@ type Pool struct {
 	procs           map[string]*agentProc
 	diagnostics     map[string]*adapterDiagnostics
 	tokens          map[string]string
-	expiredDone     map[string]bool
 	recoveryBackoff time.Duration
 	onRecovery      func(agentID string, prevTurn int64)
 	onReconcile     func()
@@ -71,7 +69,6 @@ func NewPool(cfg *config.Config, st *store.Store, hb *hub.Hub, paths config.Path
 		procs:           make(map[string]*agentProc),
 		diagnostics:     make(map[string]*adapterDiagnostics),
 		tokens:          make(map[string]string),
-		expiredDone:     make(map[string]bool),
 		recoveryBackoff: 1 * time.Second,
 	}
 }
@@ -110,6 +107,20 @@ func (p *Pool) ValidateAgentToken(agentID, tok string) bool {
 	return subtle.ConstantTimeCompare([]byte(expected), []byte(tok)) == 1
 }
 
+// RegisterStatic applies configuration once, before any adapter starts.
+// Starting a process must not reset live limits or re-arm watches.
+func (p *Pool) RegisterStatic(ctx context.Context, id string) error {
+	ac := p.cfg.Agents[id]
+	path := p.cfg.Instance.WorkspaceAbs
+	if ac.Host != "" && ac.Host != "local" {
+		path = ac.RemoteWorkspace
+	} else if ac.Worktree == "isolated" {
+		path = filepath.Join(p.paths.WorktreesDir, id)
+	}
+	return p.store.UpsertAgent(ctx, store.Agent{ID: id, Preset: ac.Preset, Host: ac.Host, WorktreeMode: ac.Worktree, WorktreePath: path,
+		State: "stopped", Capabilities: ac.Capabilities, MaxTurns: ac.MaxTurns}, ac.Subscriptions...)
+}
+
 func (p *Pool) StartAgent(ctx context.Context, agentID string) error {
 	ac, ok := p.cfg.Agents[agentID]
 	if !ok {
@@ -120,46 +131,26 @@ func (p *Pool) StartAgent(ctx context.Context, agentID string) error {
 		return fmt.Errorf("preset %q not found", ac.Preset)
 	}
 
-	wtPath := p.cfg.Instance.WorkspaceAbs
-	branch := ""
-	if ac.Host != "" && ac.Host != "local" {
-		wtPath = ac.RemoteWorkspace
-	} else if ac.Worktree == "isolated" {
-		var err error
+	ag, err := p.store.GetAgent(ctx, agentID)
+	if err == store.ErrNotFound {
+		if err = p.RegisterStatic(ctx, agentID); err != nil {
+			return err
+		}
+		ag, err = p.store.GetAgent(ctx, agentID)
+	}
+	if err != nil {
+		return err
+	}
+	path, branch := ag.WorktreePath, ""
+	if (ac.Host == "" || ac.Host == "local") && ac.Worktree == "isolated" {
 		p.wtMu.Lock()
-		wtPath, branch, err = gitutil.CreateWorktree(ctx, p.cfg.Instance.WorkspaceAbs, agentID)
+		path, branch, err = gitutil.CreateWorktree(ctx, p.cfg.Instance.WorkspaceAbs, agentID)
 		p.wtMu.Unlock()
 		if err != nil {
 			return err
 		}
 	}
-
-	// P0-2: Preserve persisted acp_session_id and turns_used across full AED instance restarts.
-	existingSessionID := ""
-	existingTurnsUsed := 0
-	if prev, err := p.store.GetAgent(ctx, agentID); err == nil {
-		existingSessionID = prev.ACPSessionID
-		existingTurnsUsed = prev.TurnsUsed
-	}
-
-	if err := p.store.UpsertAgent(ctx, store.Agent{
-		ID:           agentID,
-		Preset:       ac.Preset,
-		Host:         ac.Host,
-		WorktreeMode: ac.Worktree,
-		WorktreePath: wtPath,
-		GitBranch:    branch,
-		State:        "idle",
-		Capabilities: ac.Capabilities,
-		MaxTurns:     ac.MaxTurns,
-	}); err != nil {
-		return err
-	}
-	if err := p.store.ApplyWatch(ctx, agentID, ac.Subscriptions, nil, nil); err != nil {
-		return err
-	}
-
-	_, err := p.bootProcess(ctx, agentID, ac, preset, wtPath, existingSessionID, "", 0, existingTurnsUsed > 0)
+	_, err = p.bootProcess(ctx, agentID, ac, preset, path, branch, ag.ACPSessionID, "", 0, ag.TurnsUsed > 0)
 	return err
 }
 
@@ -168,7 +159,7 @@ func (p *Pool) bootProcess(
 	agentID string,
 	ac config.AgentConfig,
 	preset config.PresetConfig,
-	wtPath string,
+	wtPath, branch string,
 	resumeSessionID string,
 	forkFromSessionID string,
 	priorCrashes int,
@@ -199,9 +190,8 @@ func (p *Pool) bootProcess(
 	}
 
 	tok := p.AgentToken(agentID)
-	permMode := ac.PermissionMode
-	if permMode == "" {
-		permMode = "delegate"
+	if ac.PermissionMode == "" {
+		ac.PermissionMode = "delegate"
 	}
 
 	reqHandler := func(rctx context.Context, method string, params json.RawMessage) (any, *rpcErrObj) {
@@ -249,7 +239,7 @@ func (p *Pool) bootProcess(
 				return nil, &rpcErrObj{Code: -32602, Message: err.Error()}
 			}
 			allow := false
-			switch permMode {
+			switch ac.PermissionMode {
 			case "deny":
 				allow = false
 			case "auto_worktree":
@@ -428,30 +418,13 @@ func (p *Pool) bootProcess(
 			diag.mu.Unlock()
 		}
 	}
-	p.mu.RLock()
-	if p.stopped {
-		p.mu.RUnlock()
-		cl.close()
-		return false, fmt.Errorf("pool stopped")
-	}
-	p.mu.RUnlock()
-
-	if err := p.store.UpdateAgentSession(ctx, agentID, sessID); err != nil {
-		return failBoot("persist_session", fmt.Errorf("acp persist session %s: %w", agentID, err))
-	}
-	if err := p.store.UpdateAgentState(ctx, agentID, "idle"); err != nil {
-		return failBoot("persist_state", fmt.Errorf("acp persist state %s: %w", agentID, err))
-	}
-
 	proc := &agentProc{
 		diag:         diag,
 		agentID:      agentID,
 		client:       cl,
-		caps:         caps,
+		config:       ac,
 		sessionID:    sessID,
 		worktreePath: wtPath,
-		remoteSock:   remoteSock,
-		permMode:     permMode,
 		crashes:      priorCrashes,
 	}
 
@@ -460,6 +433,10 @@ func (p *Pool) bootProcess(
 		p.mu.Unlock()
 		cl.close()
 		return false, fmt.Errorf("pool stopped")
+	}
+	if err := p.store.ActivateAgent(ctx, agentID, sessID, branch, priorCrashes > 0); err != nil {
+		p.mu.Unlock()
+		return failBoot("persist_session", fmt.Errorf("activate %s: %w", agentID, err))
 	}
 	if old, exists := p.procs[agentID]; exists {
 		old.stopping.Store(true)
@@ -482,12 +459,12 @@ func (p *Pool) bootProcess(
 
 	go func() {
 		defer p.watchWG.Done()
-		p.watchCrash(proc, ac, preset)
+		p.watchCrash(proc, preset)
 	}()
 	return forkedOK, nil
 }
 
-func (p *Pool) watchCrash(proc *agentProc, ac config.AgentConfig, preset config.PresetConfig) {
+func (p *Pool) watchCrash(proc *agentProc, preset config.PresetConfig) {
 	<-proc.client.done
 	if proc.stopping.Load() {
 		return
@@ -539,7 +516,7 @@ func (p *Pool) watchCrash(proc *agentProc, ac config.AgentConfig, preset config.
 		if proc.stopping.Load() {
 			return
 		}
-		_, err := p.bootProcess(ctx, proc.agentID, ac, preset, proc.worktreePath, proc.sessionID, "", nextCrashes, true)
+		_, err := p.bootProcess(ctx, proc.agentID, proc.config, preset, proc.worktreePath, "", proc.sessionID, "", nextCrashes, true)
 		if err == nil {
 			if onReconcile != nil {
 				onReconcile()
@@ -650,10 +627,6 @@ func (p *Pool) CancelTurn(ctx context.Context, agentID string) error {
 }
 
 func (p *Pool) Spawn(ctx context.Context, parentID string, req mcp.SpawnRequest) (*mcp.SpawnResult, error) {
-	parent, err := p.store.GetAgent(ctx, parentID)
-	if err != nil {
-		return nil, err
-	}
 	if _, err := p.store.GetAgent(ctx, req.Name); err == nil {
 		return nil, fmt.Errorf("[EINVAL] agent %q already exists", req.Name)
 	}
@@ -667,17 +640,9 @@ func (p *Pool) Spawn(ctx context.Context, parentID string, req mcp.SpawnRequest)
 	presetName := req.Mode
 	forkFromSession := ""
 	if req.Mode == "fork_self" {
-		// Walk parent_id chain to find the concrete preset name across nested forks (A -> B -> C).
-		cur := parent
-		for strings.HasPrefix(cur.Preset, "fork:") && cur.ParentID != "" {
-			next, err := p.store.GetAgent(ctx, cur.ParentID)
-			if err != nil {
-				break
-			}
-			cur = next
-		}
-		presetName = cur.Preset
-		forkFromSession = parent.ACPSessionID
+		// The process already resolved its preset. Persist fork:<id> only for audit.
+		presetName = parentProc.config.Preset
+		forkFromSession = parentProc.sessionID
 	}
 	preset, ok := p.cfg.Presets[presetName]
 	if !ok {
@@ -685,6 +650,7 @@ func (p *Pool) Spawn(ctx context.Context, parentID string, req mcp.SpawnRequest)
 	}
 
 	wtPath := p.cfg.Instance.WorkspaceAbs
+	var err error
 	branch := ""
 	if req.Worktree == "isolated" {
 		wtPath, branch, err = gitutil.CreateWorktree(ctx, p.cfg.Instance.WorkspaceAbs, req.Name)
@@ -707,7 +673,7 @@ func (p *Pool) Spawn(ctx context.Context, parentID string, req mcp.SpawnRequest)
 		ID:             req.Name,
 		Preset:         presetName,
 		Worktree:       req.Worktree,
-		PermissionMode: parentProc.permMode,
+		PermissionMode: parentProc.config.PermissionMode,
 		MaxTurns:       req.MaxTurns,
 		Host:           "local",
 		Capabilities:   req.Capabilities,
@@ -720,22 +686,15 @@ func (p *Pool) Spawn(ctx context.Context, parentID string, req mcp.SpawnRequest)
 		WorktreeMode: req.Worktree,
 		WorktreePath: wtPath,
 		GitBranch:    branch,
-		State:        "idle",
+		State:        "stopped",
 		Capabilities: req.Capabilities,
 		MaxTurns:     req.MaxTurns,
 		ExpiresAt:    exp,
-	}); err != nil {
+	}, config.SubscriptionConfig{Filter: "inbox/" + req.Name, Wake: true}, config.SubscriptionConfig{Filter: "irq/critical/#", Wake: true}); err != nil {
 		return nil, err
 	}
-	if err := p.store.ApplyWatch(ctx, req.Name, []config.SubscriptionConfig{
-		{Filter: "inbox/" + req.Name, Wake: true}, {Filter: "irq/critical/#", Wake: true},
-	}, nil, nil); err != nil {
-		_ = p.store.UpdateAgentState(ctx, req.Name, "stopped")
-		return nil, err
-	}
-	forkedOK, err := p.bootProcess(ctx, req.Name, childAC, preset, wtPath, "", forkFromSession, 0, false)
+	forkedOK, err := p.bootProcess(ctx, req.Name, childAC, preset, wtPath, branch, "", forkFromSession, 0, false)
 	if err != nil {
-		_ = p.store.UpdateAgentState(ctx, req.Name, "stopped")
 		// Preserve the checkout even if startup failed or the turn budget expired.
 		return nil, err
 	}
@@ -749,11 +708,6 @@ func (p *Pool) Spawn(ctx context.Context, parentID string, req mcp.SpawnRequest)
 
 func (p *Pool) HandleAgentExpired(ctx context.Context, ag store.Agent) {
 	p.mu.Lock()
-	if p.expiredDone[ag.ID] {
-		p.mu.Unlock()
-		return
-	}
-	p.expiredDone[ag.ID] = true
 	proc, ok := p.procs[ag.ID]
 	if ok {
 		proc.stopping.Store(true)
@@ -764,13 +718,6 @@ func (p *Pool) HandleAgentExpired(ctx context.Context, ag store.Agent) {
 		proc.client.close()
 	}
 	// Preserve the checkout even if startup failed or the turn budget expired.
-	// Refund unused turns back to parent (PRD §5.8)
-	if ag.ParentID != "" {
-		rem := ag.MaxTurns - ag.TurnsUsed
-		if rem > 0 {
-			_ = p.store.AdjustAgentTurns(ctx, ag.ParentID, 0, rem, nil)
-		}
-	}
 }
 
 func (p *Pool) StopAll(ctx context.Context) error {

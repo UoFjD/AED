@@ -273,9 +273,7 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 				continue
 			}
 
-			if snap, err := json.Marshal(map[string]any{"holder": l.Holder, "epoch": l.Epoch}); err == nil {
-				_ = d.hub.PublishRetained("sys/instance/master", snap)
-			}
+			d.hub.PublishMaster(l)
 			_ = writeLine(rpcResp{OK: true, Result: l})
 
 		case "approve":
@@ -523,8 +521,10 @@ func (d *Daemon) rpcStatus(ctx context.Context, verbose bool) (*StatusResult, er
 		return nil, err
 	}
 	leases, _ := d.store.ListActiveLeases(ctx, "")
-	openO, _ := d.store.ListObligations(ctx, "open", "")
-	claimedO, _ := d.store.ListObligations(ctx, "claimed", "")
+	openO, err := d.store.ActiveObligations(ctx, "")
+	if err != nil {
+		return nil, err
+	}
 	latestSeq, _ := d.store.LatestSeq(ctx)
 	res := &StatusResult{
 		Adapters:           d.pool.AdapterStatuses(),
@@ -533,7 +533,7 @@ func (d *Daemon) rpcStatus(ctx context.Context, verbose bool) (*StatusResult, er
 		Master:             master,
 		Agents:             agents,
 		Leases:             leases,
-		OpenObligations:    append(openO, claimedO...),
+		OpenObligations:    openO,
 		PendingPermissions: d.pool.PermissionBroker().ListPending(),
 		LatestSeq:          latestSeq,
 	}
@@ -562,10 +562,7 @@ func (d *Daemon) rpcStatus(ctx context.Context, verbose bool) (*StatusResult, er
 	for _, ag := range agents {
 		av := AgentVerboseStatus{
 			ReportedModel:  "unknown",
-			RemainingTurns: ag.MaxTurns - ag.TurnsUsed,
-		}
-		if av.RemainingTurns < 0 {
-			av.RemainingTurns = 0
+			RemainingTurns: ag.RemainingTurns(),
 		}
 		if subs, err := d.store.ListSubscriptions(ctx, ag.ID); err == nil {
 			av.Subscriptions = subs

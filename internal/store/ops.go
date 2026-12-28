@@ -58,7 +58,7 @@ func unmarshalAnchor(ns sql.NullString) *GitAnchor {
 
 // --- Agents ---
 
-func (s *Store) UpsertAgent(ctx context.Context, a Agent) error {
+func (s *Store) UpsertAgent(ctx context.Context, a Agent, subscriptions ...config.SubscriptionConfig) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 	if a.CreatedAt == 0 {
@@ -75,7 +75,12 @@ func (s *Store) UpsertAgent(ctx context.Context, a Agent) error {
 	if a.MaskNonIRQ {
 		mask = 1
 	}
-	_, err := s.wdb.ExecContext(ctx, `
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO agents(
 			id, parent_id, preset, host, worktree_mode, worktree_path, git_branch,
 			acp_session_id, state, mask_non_irq, capabilities_json, turns_used,
@@ -100,13 +105,27 @@ func (s *Store) UpsertAgent(ctx context.Context, a Agent) error {
 				) SELECT COALESCE(SUM(used), 0) FROM children
 			),
 			expires_at = excluded.expires_at
+		WHERE excluded.parent_id IS NULL
 	`,
 		a.ID, nullStr(a.ParentID), a.Preset, a.Host, a.WorktreeMode, a.WorktreePath,
 		nullStr(a.GitBranch), nullStr(a.ACPSessionID), a.State, mask, string(capsJSON),
 		a.TurnsUsed, a.MaxTurns, nullInt64(a.ExpiresAt), a.LastInboxAckSeq,
 		a.LastWakeEvalSeq, a.ContextTokensEst, a.CreatedAt,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("[EINVAL] agent %q conflicts with a dynamic identity", a.ID)
+	}
+	if err := applyWatch(ctx, tx, a.ID, subscriptions, nil, nil); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func scanAgent(sc interface{ Scan(...any) error }) (Agent, error) {
@@ -153,7 +172,10 @@ func (s *Store) GetAgent(ctx context.Context, id string) (*Agent, error) {
 }
 
 func (s *Store) ListAgents(ctx context.Context) ([]Agent, error) {
-	rows, err := s.rdb.QueryContext(ctx, `SELECT `+agentCols+` FROM agents ORDER BY created_at ASC, id ASC`)
+	return s.queryAgents(ctx, `SELECT `+agentCols+` FROM agents ORDER BY created_at ASC, id ASC`)
+}
+func (s *Store) queryAgents(ctx context.Context, q string, args ...any) ([]Agent, error) {
+	rows, err := s.rdb.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -167,6 +189,31 @@ func (s *Store) ListAgents(ctx context.Context) ([]Agent, error) {
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) CheckSpawnSlots(ctx context.Context, ag *Agent, name string, caps []string) error {
+	if ag.State == "stopped" {
+		return fmt.Errorf("[ESTALE] parent %s stopped", ag.ID)
+	}
+	_, _, maxChildren := config.ParseSpawnCap(ag.Capabilities)
+	// Concurrency slot quota (max_children) including slots already delegated to active children
+	activeChildren, err := s.ListActiveChildren(ctx, ag.ID)
+	if err != nil {
+		return err
+	}
+	usedSlots := 0
+	for _, ch := range activeChildren {
+		usedSlots++
+		_, _, chSub := config.ParseSpawnCap(ch.Capabilities)
+		usedSlots += chSub
+	}
+	_, _, childSubSlots := config.ParseSpawnCap(caps)
+	if usedSlots+1+childSubSlots > maxChildren {
+		return fmt.Errorf("[EQUOTA] spawning %q exceeds max_children=%d (used_slots=%d, requested=%d)",
+			name, maxChildren, usedSlots, 1+childSubSlots)
+	}
+
+	return nil
 }
 
 func (s *Store) CountActiveChildren(ctx context.Context, parentID string) (int, error) {
@@ -177,21 +224,8 @@ func (s *Store) CountActiveChildren(ctx context.Context, parentID string) (int, 
 }
 
 func (s *Store) ListActiveChildren(ctx context.Context, parentID string) ([]Agent, error) {
-	rows, err := s.rdb.QueryContext(ctx,
+	return s.queryAgents(ctx,
 		`SELECT `+agentCols+` FROM agents WHERE parent_id = ? AND state != 'stopped'`, parentID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Agent
-	for rows.Next() {
-		a, err := scanAgent(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
 }
 
 // AdjustStaticTurnLimits applies configuration deltas to effective limits.
@@ -227,7 +261,8 @@ func (s *Store) AllocateTurns(ctx context.Context, agentID string, amount int) e
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 	res, err := s.wdb.ExecContext(ctx,
-		`UPDATE agents SET max_turns = max_turns - ? WHERE id = ? AND (max_turns - turns_used) >= ?`,
+		`UPDATE agents SET max_turns = max_turns - ? WHERE id = ? AND state!='stopped' AND (max_turns - turns_used) >= ?
+ + (SELECT COUNT(*) FROM turns WHERE agent_id=agents.id AND status IN ('pending','running'))`,
 		amount, agentID, amount)
 	if err != nil {
 		return err
@@ -242,14 +277,39 @@ func (s *Store) AllocateTurns(ctx context.Context, agentID string, amount int) e
 func (s *Store) UpdateAgentState(ctx context.Context, id, state string) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	_, err := s.wdb.ExecContext(ctx, `UPDATE agents SET state = ? WHERE id = ?`, state, id)
+	_, err := s.wdb.ExecContext(ctx, `UPDATE agents SET state = ? WHERE id = ? AND NOT (parent_id IS NOT NULL AND state='stopped' AND ?='fault')`, state, id, state)
 	return err
 }
 
-func (s *Store) UpdateAgentSession(ctx context.Context, id, sessionID string) error {
+// A delayed crash recovery must not revive an expired child.
+func (s *Store) ActivateAgent(ctx context.Context, id, sessionID, branch string, recovering bool) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	_, err := s.wdb.ExecContext(ctx, `UPDATE agents SET acp_session_id = ? WHERE id = ?`, nullStr(sessionID), id)
+	// Preflight precedes a process handshake. Serialize the final admission
+	// with other activations under the existing single-writer lock.
+	if !recovering {
+		a, err := s.GetAgent(ctx, id)
+		if err != nil {
+			return err
+		}
+		if a.ParentID != "" {
+			parent, err := s.GetAgent(ctx, a.ParentID)
+			if err != nil {
+				return err
+			}
+			if err = s.CheckSpawnSlots(ctx, parent, id, a.Capabilities); err != nil {
+				return err
+			}
+		}
+	}
+	res, err := s.wdb.ExecContext(ctx, `UPDATE agents SET acp_session_id=?, git_branch=COALESCE(?,git_branch), state='idle' WHERE id=? AND (NOT ? OR state!='stopped')`, nullStr(sessionID), nullStr(branch), id, recovering)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n != 1 {
+		return ErrNotFound
+	}
 	return err
 }
 
@@ -273,19 +333,33 @@ func (s *Store) UpdateAgentCursors(ctx context.Context, id string, wakeSeq, inbo
 	return nil
 }
 
-func (s *Store) AdjustAgentTurns(ctx context.Context, id string, deltaUsed, deltaMax int, contextTokensEst *int) error {
+// Failed startup has no live child to retire. Undo its reservation even
+// when the requesting transport has already disconnected.
+func (s *Store) RefundFailedSpawn(ctx context.Context, parent string, amount int) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	if contextTokensEst != nil {
-		_, err := s.wdb.ExecContext(ctx,
-			`UPDATE agents SET turns_used = turns_used + ?, max_turns = max_turns + ?, context_tokens_est = ? WHERE id = ?`,
-			deltaUsed, deltaMax, *contextTokensEst, id)
-		return err
+	return refundTurns(context.WithoutCancel(ctx), s.wdb, parent, amount)
+}
+
+func refundTurns(ctx context.Context, ex sqlExecer, parent string, left int) error {
+	// A child can outlive its parent. Skip already retired intermediates.
+	res, e := ex.ExecContext(ctx, `WITH RECURSIVE lineage(id,parent_id,state) AS (
+ SELECT id,parent_id,state FROM agents WHERE id=?
+ UNION ALL SELECT a.id,a.parent_id,a.state FROM agents a JOIN lineage l ON a.id=l.parent_id WHERE l.state='stopped'
+ ) UPDATE agents SET max_turns=max_turns+? WHERE id IN
+ (SELECT id FROM lineage WHERE state!='stopped' OR parent_id IS NULL)`, parent, left)
+
+	if e != nil {
+		return e
 	}
-	_, err := s.wdb.ExecContext(ctx,
-		`UPDATE agents SET turns_used = turns_used + ?, max_turns = max_turns + ? WHERE id = ?`,
-		deltaUsed, deltaMax, id)
-	return err
+	n, e := res.RowsAffected()
+	if e != nil {
+		return e
+	}
+	if n != 1 {
+		return fmt.Errorf("refund to %q affected %d accounts", parent, n)
+	}
+	return nil
 }
 
 // --- Events ---
@@ -436,21 +510,7 @@ func (s *Store) GetEventsBySeqs(ctx context.Context, seqs []int64) ([]Event, err
 		placeholders[i] = "?"
 		args[i] = seq
 	}
-	rows, err := s.rdb.QueryContext(ctx,
-		`SELECT `+eventCols+` FROM events WHERE seq IN (`+strings.Join(placeholders, ",")+`) ORDER BY seq ASC`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Event
-	for rows.Next() {
-		ev, err := scanEvent(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, ev)
-	}
-	return out, rows.Err()
+	return queryEvents(ctx, s.rdb, `SELECT `+eventCols+` FROM events WHERE seq IN (`+strings.Join(placeholders, ",")+`) ORDER BY seq ASC`, args...)
 }
 
 func (s *Store) ListAllEventsSince(ctx context.Context, sinceSeq int64) ([]Event, error) {
@@ -690,11 +750,41 @@ func (s *Store) TriggerWait(ctx context.Context, waitID, triggeredByJSON string)
 	return err
 }
 
-func (s *Store) CancelWaitsForAgent(ctx context.Context, agentID string) error {
+// ExpireChild owns the live-to-stopped edge. Startup suspension and normal
+// shutdown never refund here: restart derives caps from descendant usage.
+func (s *Store) ExpireChild(ctx context.Context, id string, now int64) (bool, error) {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	_, err := s.wdb.ExecContext(ctx, `UPDATE waits SET status = 'cancelled' WHERE agent_id = ? AND status = 'armed'`, agentID)
-	return err
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var parent string
+	var left int
+	err = tx.QueryRowContext(ctx, `UPDATE agents SET state='stopped'
+ WHERE id=? AND parent_id IS NOT NULL AND state NOT IN ('running','stopped')
+ AND (expires_at<=? OR turns_used>=max_turns)
+ AND NOT EXISTS(SELECT 1 FROM turns WHERE agent_id=? AND status='running')
+ RETURNING parent_id,max_turns-turns_used`, id, now, id).Scan(&parent, &left)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE waits SET status='cancelled' WHERE agent_id=? AND status='armed'`, id); err != nil {
+		return false, err
+	}
+	if left > 0 {
+		if err := refundTurns(ctx, tx, parent, left); err != nil {
+			return false, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // --- Slots (CAS) ---
@@ -945,7 +1035,7 @@ func (s *Store) TransitionObligation(ctx context.Context, id, newStatus, resultJ
 	if n == 0 {
 		return nil, ErrNotFound
 	}
-	return s.getObligationLocked(ctx, id)
+	return getObligation(ctx, s.wdb, id)
 }
 
 // TransitionObligationWithEvent atomically guards the status transition in SQL
@@ -991,18 +1081,15 @@ type sqlQueryer interface {
 }
 
 func getObligation(ctx context.Context, q sqlQueryer, id string) (*Obligation, error) {
-	row := q.QueryRowContext(ctx, `
-		SELECT id, parent_id, issuer, assignee, title, spec_json, require_clean_git, status, result_json, resolved_git_json, created_seq, updated_seq
-		FROM obligations WHERE id = ?`, id)
+	row := q.QueryRowContext(ctx, obligationSelect+" WHERE id=?", id)
 	o, err := scanObligation(row)
 	if err == sql.ErrNoRows {
 		return nil, ErrNotFound
 	}
-	return &o, err
-}
-
-func (s *Store) getObligationLocked(ctx context.Context, id string) (*Obligation, error) {
-	return getObligation(ctx, s.wdb, id)
+	if err != nil {
+		return nil, err
+	}
+	return &o, nil
 }
 
 func scanObligation(sc interface{ Scan(...any) error }) (Obligation, error) {
@@ -1024,17 +1111,20 @@ func scanObligation(sc interface{ Scan(...any) error }) (Obligation, error) {
 }
 
 func (s *Store) GetObligation(ctx context.Context, id string) (*Obligation, error) {
-	row := s.rdb.QueryRowContext(ctx, `
-		SELECT id, parent_id, issuer, assignee, title, spec_json, require_clean_git, status, result_json, resolved_git_json, created_seq, updated_seq
-		FROM obligations WHERE id = ?`, id)
-	o, err := scanObligation(row)
-	if err == sql.ErrNoRows {
-		return nil, ErrNotFound
+	return getObligation(ctx, s.rdb, id)
+}
+
+const activeStatuses = "('open','claimed')"
+const obligationSelect = "SELECT id, parent_id, issuer, assignee, title, spec_json, require_clean_git, status, result_json, resolved_git_json, created_seq, updated_seq FROM obligations"
+
+// Empty party is the status view (open first, then claimed). A kernel
+// frame needs both sides of the assignment in creation order.
+func (s *Store) ActiveObligations(ctx context.Context, party string) ([]Obligation, error) {
+	const q = " WHERE status IN " + activeStatuses
+	if party == "" {
+		return s.queryObligations(ctx, q+" ORDER BY status DESC,created_seq")
 	}
-	if err != nil {
-		return nil, err
-	}
-	return &o, nil
+	return s.queryObligations(ctx, q+" AND (issuer=? OR assignee=?) ORDER BY created_seq", party, party)
 }
 
 func (s *Store) ListObligations(ctx context.Context, status, assignee string) ([]Obligation, error) {
@@ -1048,12 +1138,14 @@ func (s *Store) ListObligations(ctx context.Context, status, assignee string) ([
 		conds = append(conds, "assignee = ?")
 		args = append(args, assignee)
 	}
-	q := `SELECT id, parent_id, issuer, assignee, title, spec_json, require_clean_git, status, result_json, resolved_git_json, created_seq, updated_seq FROM obligations`
+	suffix := ""
 	if len(conds) > 0 {
-		q += " WHERE " + strings.Join(conds, " AND ")
+		suffix = " WHERE " + strings.Join(conds, " AND ")
 	}
-	q += " ORDER BY created_seq ASC"
-	rows, err := s.rdb.QueryContext(ctx, q, args...)
+	return s.queryObligations(ctx, suffix+" ORDER BY created_seq", args...)
+}
+func (s *Store) queryObligations(ctx context.Context, suffix string, args ...any) ([]Obligation, error) {
+	rows, err := s.rdb.QueryContext(ctx, obligationSelect+suffix, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1080,7 +1172,7 @@ func (s *Store) DeadlockCandidates(ctx context.Context) (ids []string, hasWaits 
 		SELECT o.id, EXISTS(SELECT 1 FROM waiting),
 		       COALESCE(a.state='idle',0) AND o.assignee NOT IN (SELECT agent_id FROM waiting)
 		FROM obligations o LEFT JOIN agents a ON a.id=o.assignee
-		WHERE o.status IN ('open','claimed') ORDER BY o.id`)
+		WHERE o.status IN `+activeStatuses+` ORDER BY o.id`)
 	if err != nil {
 		return nil, false, 0, err
 	}
@@ -1113,21 +1205,11 @@ func (s *Store) AcquireLease(ctx context.Context, resource, caller, scope string
 	}
 	defer tx.Rollback()
 
-	var cur Lease
-	var holder sql.NullString
-	var bTurn, exp sql.NullInt64
-	err = tx.QueryRowContext(ctx, `SELECT resource, holder, epoch, scope, bound_turn_id, expires_at FROM leases WHERE resource = ?`, resource).
-		Scan(&cur.Resource, &holder, &cur.Epoch, &cur.Scope, &bTurn, &exp)
-	exists := true
-	if err == sql.ErrNoRows {
-		exists = false
-	} else if err != nil {
+	cur, err := readLease(tx.QueryRowContext(ctx, leaseSelect+" WHERE resource = ?", resource))
+	exists := err != sql.ErrNoRows
+	if exists && err != nil {
 		return nil, false, err
 	}
-	cur.Holder = holder.String
-	cur.BoundTurnID = ptrInt64(bTurn)
-	cur.ExpiresAt = ptrInt64(exp)
-
 	if exists && cur.Holder != "" && cur.Holder != caller {
 		if cur.ExpiresAt == nil || *cur.ExpiresAt > nowMs {
 			return &cur, false, nil
@@ -1186,37 +1268,33 @@ func (s *Store) TransferLease(ctx context.Context, resource, fromHolder, toHolde
 	}
 	defer tx.Rollback()
 
-	var epoch int64
-	var holder sql.NullString
-	var scope string
-	var exp sql.NullInt64
-	err = tx.QueryRowContext(ctx, `SELECT holder, epoch, scope, expires_at FROM leases WHERE resource = ?`, resource).
-		Scan(&holder, &epoch, &scope, &exp)
+	l := Lease{Resource: resource, Holder: toHolder}
+	err = tx.QueryRowContext(ctx, `UPDATE leases SET holder=?, epoch=epoch+1,
+ bound_turn_id=CASE WHEN scope='turn' THEN (SELECT max(id) FROM turns WHERE agent_id=? AND status='running') END
+ WHERE resource=? AND holder=? AND (expires_at IS NULL OR expires_at>unixepoch('subsec')*1000)
+ RETURNING epoch,scope,bound_turn_id,expires_at`, toHolder, toHolder, resource, fromHolder).Scan(&l.Epoch, &l.Scope, &l.BoundTurnID, &l.ExpiresAt)
 	if err == sql.ErrNoRows {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	if holder.String != fromHolder {
+		var exists bool
+		if e := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM leases WHERE resource=?)", resource).Scan(&exists); e != nil {
+			return nil, e
+		}
+		if !exists {
+			return nil, ErrNotFound
+		}
 		return nil, ErrStaleLease
 	}
-	nextEpoch := epoch + 1
-	_, err = tx.ExecContext(ctx,
-		`UPDATE leases SET holder = ?, epoch = ?, bound_turn_id = NULL WHERE resource = ?`,
-		toHolder, nextEpoch, resource)
 	if err != nil {
 		return nil, err
 	}
 	if resource == "role/master" {
-		if err := recordMasterPivot(ctx, tx, fromHolder, toHolder, nextEpoch); err != nil {
+		if err := recordMasterPivot(ctx, tx, fromHolder, toHolder, l.Epoch); err != nil {
 			return nil, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	return &Lease{Resource: resource, Holder: toHolder, Epoch: nextEpoch, Scope: scope, ExpiresAt: ptrInt64(exp)}, nil
+	return &l, nil
 }
 
 // Append to the existing timeline under the same writer lock as the lease.
@@ -1256,27 +1334,26 @@ func (s *Store) ForceSetMaster(ctx context.Context, agentID string) (*Lease, err
 	return &l, nil
 }
 
-func (s *Store) GetLease(ctx context.Context, resource string) (*Lease, error) {
+const leaseSelect = "SELECT resource,COALESCE(holder,''),epoch,scope,bound_turn_id,expires_at FROM leases"
+
+func readLease(row interface{ Scan(...any) error }) (Lease, error) {
 	var l Lease
-	var holder sql.NullString
-	var bTurn, exp sql.NullInt64
-	err := s.rdb.QueryRowContext(ctx,
-		`SELECT resource, holder, epoch, scope, bound_turn_id, expires_at FROM leases WHERE resource = ?`, resource).
-		Scan(&l.Resource, &holder, &l.Epoch, &l.Scope, &bTurn, &exp)
+	err := row.Scan(&l.Resource, &l.Holder, &l.Epoch, &l.Scope, &l.BoundTurnID, &l.ExpiresAt)
+	return l, err
+}
+func (s *Store) GetLease(ctx context.Context, resource string) (*Lease, error) {
+	l, err := readLease(s.rdb.QueryRowContext(ctx, leaseSelect+" WHERE resource = ?", resource))
 	if err == sql.ErrNoRows {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	l.Holder = holder.String
-	l.BoundTurnID = ptrInt64(bTurn)
-	l.ExpiresAt = ptrInt64(exp)
 	return &l, nil
 }
 
 func (s *Store) ListActiveLeases(ctx context.Context, holderFilter string) ([]Lease, error) {
-	q := `SELECT resource, holder, epoch, scope, bound_turn_id, expires_at FROM leases WHERE holder IS NOT NULL`
+	q := leaseSelect + ` WHERE holder IS NOT NULL`
 	var args []any
 	if holderFilter != "" {
 		q += ` AND holder = ?`
@@ -1287,57 +1364,20 @@ func (s *Store) ListActiveLeases(ctx context.Context, holderFilter string) ([]Le
 	if err != nil {
 		return nil, err
 	}
+	return collectLeases(rows)
+}
+
+func collectLeases(rows *sql.Rows) ([]Lease, error) {
 	defer rows.Close()
 	var out []Lease
 	for rows.Next() {
-		var l Lease
-		var holder sql.NullString
-		var bTurn, exp sql.NullInt64
-		if err := rows.Scan(&l.Resource, &holder, &l.Epoch, &l.Scope, &bTurn, &exp); err != nil {
+		l, err := readLease(rows)
+		if err != nil {
 			return nil, err
 		}
-		l.Holder = holder.String
-		l.BoundTurnID = ptrInt64(bTurn)
-		l.ExpiresAt = ptrInt64(exp)
 		out = append(out, l)
 	}
 	return out, rows.Err()
-}
-
-func (s *Store) ReleaseTurnLeases(ctx context.Context, agentID string) ([]string, error) {
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
-	tx, err := s.wdb.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-
-	rows, err := tx.QueryContext(ctx, `SELECT resource FROM leases WHERE holder = ? AND scope = 'turn'`, agentID)
-	if err != nil {
-		return nil, err
-	}
-	var released []string
-	for rows.Next() {
-		var r string
-		if err := rows.Scan(&r); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		released = append(released, r)
-	}
-	rows.Close()
-	if len(released) > 0 {
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE leases SET holder = NULL, bound_turn_id = NULL, expires_at = NULL WHERE holder = ? AND scope = 'turn'`,
-			agentID); err != nil {
-			return nil, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return released, nil
 }
 
 func (s *Store) ExpireLeases(ctx context.Context, nowMs int64) ([]Lease, error) {
@@ -1350,26 +1390,15 @@ func (s *Store) ExpireLeases(ctx context.Context, nowMs int64) ([]Lease, error) 
 	defer tx.Rollback()
 
 	rows, err := tx.QueryContext(ctx,
-		`SELECT resource, holder, epoch, scope, bound_turn_id, expires_at FROM leases WHERE holder IS NOT NULL AND expires_at IS NOT NULL AND expires_at <= ?`,
+		leaseSelect+` WHERE holder IS NOT NULL AND expires_at IS NOT NULL AND expires_at <= ?`,
 		nowMs)
 	if err != nil {
 		return nil, err
 	}
-	var expired []Lease
-	for rows.Next() {
-		var l Lease
-		var h sql.NullString
-		var bt, exp sql.NullInt64
-		if err := rows.Scan(&l.Resource, &h, &l.Epoch, &l.Scope, &bt, &exp); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		l.Holder = h.String
-		l.BoundTurnID = ptrInt64(bt)
-		l.ExpiresAt = ptrInt64(exp)
-		expired = append(expired, l)
+	expired, err := collectLeases(rows)
+	if err != nil {
+		return nil, err
 	}
-	rows.Close()
 	if len(expired) > 0 {
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE leases SET holder = NULL, bound_turn_id = NULL, expires_at = NULL WHERE holder IS NOT NULL AND expires_at IS NOT NULL AND expires_at <= ?`,
@@ -1473,7 +1502,7 @@ func (s *Store) CommitWakeTurn(ctx context.Context, p WakeCommitParams) (*Turn, 
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO turns(agent_id, trigger_seqs_json, inherited_ttl, status, wake_type, wait_id, human_prompt, git_start_json, started_at)
 		SELECT id, ?, ?, 'pending', ?, ?, ?, ?, ? FROM agents
-		WHERE id = ? AND turns_used < max_turns`,
+		WHERE id = ? AND state != 'stopped' AND turns_used < max_turns`,
 		string(trigJSON), p.InheritedTTL, nullStr(p.WakeType), nullStr(p.WaitID), nullStr(p.HumanPrompt), marshalAnchor(p.GitStart), now, p.AgentID)
 	if err != nil {
 		return nil, err
@@ -1540,20 +1569,7 @@ func (s *Store) ListPendingTurns(ctx context.Context, agentID string) ([]Turn, e
 		args = append(args, agentID)
 	}
 	q += ` ORDER BY id ASC`
-	rows, err := s.rdb.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Turn
-	for rows.Next() {
-		t, err := scanTurn(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, t)
-	}
-	return out, rows.Err()
+	return s.queryTurns(ctx, q, args...)
 }
 
 // MarkInterruptedRunningTurns marks any turns left in status='running' from a prior crash as interrupted
@@ -1585,7 +1601,7 @@ func (s *Store) MarkInterruptedRunningTurns(ctx context.Context) (map[string]int
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	// A crash can also land between EndTurn and ReleaseTurnLeases.
+	// Old databases can contain completed turns with unreleased leases.
 	// Never release an unrelated binding, a TTL lease, or the manual Master.
 	if _, err := tx.ExecContext(ctx, `
    UPDATE leases SET holder=NULL, bound_turn_id=NULL, expires_at=NULL
@@ -1596,6 +1612,13 @@ func (s *Store) MarkInterruptedRunningTurns(ctx context.Context) (map[string]int
 		return nil, err
 	}
 	if len(affected) > 0 {
+		// A running turn may already have caused external effects. Charge it
+		// exactly once, before static limits are rebuilt from descendant usage.
+		if _, err := tx.ExecContext(ctx, `UPDATE agents SET turns_used=turns_used+
+ (SELECT COUNT(*) FROM turns WHERE agent_id=agents.id AND status='running')
+ WHERE id IN (SELECT agent_id FROM turns WHERE status='running')`); err != nil {
+			return nil, err
+		}
 		now := nowMS()
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE turns SET status = 'interrupted', stop_reason = 'interrupted', ended_at = ? WHERE status = 'running'`, now); err != nil {
@@ -1633,16 +1656,33 @@ func (s *Store) StartTurn(ctx context.Context, agentID string, triggerSeqs []int
 	}, nil
 }
 
-func (s *Store) EndTurn(ctx context.Context, turnID int64, gitEnd *GitAnchor, inTok, cachedTok, outTok int, stopReason string) error {
+// EndTurn settles one running turn. No observer can see completion without
+// its charge, context estimate, and release of exactly its own turn leases.
+func (s *Store) EndTurn(ctx context.Context, turnID int64, gitEnd *GitAnchor, inTok, cachedTok, outTok int, stopReason string) (string, error) {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	now := nowMS()
-	_, err := s.wdb.ExecContext(ctx, `
-		UPDATE turns
-		SET status = 'completed', git_end_json = ?, input_tokens = ?, cached_tokens = ?, output_tokens = ?, stop_reason = ?, ended_at = ?
-		WHERE id = ?`,
-		marshalAnchor(gitEnd), inTok, cachedTok, outTok, stopReason, now, turnID)
-	return err
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	var id, state string
+	err = tx.QueryRowContext(ctx, `UPDATE turns SET status='completed',git_end_json=?,input_tokens=?,cached_tokens=?,output_tokens=?,stop_reason=?,ended_at=?
+ WHERE id=? AND status='running' RETURNING agent_id`, marshalAnchor(gitEnd), inTok, cachedTok, outTok, stopReason, nowMS(), turnID).Scan(&id)
+	if err != nil {
+		return "", err
+	}
+	err = tx.QueryRowContext(ctx, `UPDATE agents SET turns_used=turns_used+1,context_tokens_est=?,
+ state=CASE WHEN state='running' THEN 'idle' ELSE state END WHERE id=? RETURNING state`, inTok+outTok, id).Scan(&state)
+	if err != nil {
+		return "", err
+	}
+	// Transfer to an idle recipient leaves a turn lease unbound until its next turn ends.
+	if _, err = tx.ExecContext(ctx, `UPDATE leases SET holder=NULL,bound_turn_id=NULL,expires_at=NULL
+ WHERE holder=? AND scope='turn' AND (bound_turn_id=? OR bound_turn_id IS NULL)`, id, turnID); err != nil {
+		return "", err
+	}
+	return state, tx.Commit()
 }
 
 func scanTurn(sc interface{ Scan(...any) error }) (Turn, error) {
@@ -1674,21 +1714,8 @@ const turnCols = `id, agent_id, trigger_seqs_json, inherited_ttl, status, wake_t
 	git_start_json, git_end_json, input_tokens, cached_tokens, output_tokens, stop_reason, started_at, ended_at, acknowledged_at`
 
 func (s *Store) ListPendingInterruptedTurns(ctx context.Context) ([]Turn, error) {
-	rows, err := s.rdb.QueryContext(ctx,
+	return s.queryTurns(ctx,
 		`SELECT `+turnCols+` FROM turns WHERE status = 'interrupted' AND acknowledged_at IS NULL ORDER BY id ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Turn
-	for rows.Next() {
-		t, err := scanTurn(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, t)
-	}
-	return out, rows.Err()
 }
 
 func (s *Store) AcknowledgeInterruptedTurn(ctx context.Context, turnID int64) (*Turn, error) {
@@ -1753,6 +1780,9 @@ func (s *Store) listTurns(ctx context.Context, agentID string, beforeID int64, l
 	}
 	q += ` ORDER BY id DESC LIMIT ?`
 	args = append(args, limit)
+	return s.queryTurns(ctx, q, args...)
+}
+func (s *Store) queryTurns(ctx context.Context, q string, args ...any) ([]Turn, error) {
 	rows, err := s.rdb.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -1779,20 +1809,7 @@ func (s *Store) ListTurnsSinceID(ctx context.Context, sinceTurnID int64, limit i
 	if limit <= 0 {
 		limit = 200
 	}
-	rows, err := s.rdb.QueryContext(ctx, `SELECT `+turnCols+` FROM turns WHERE id > ? ORDER BY id ASC LIMIT ?`, sinceTurnID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Turn
-	for rows.Next() {
-		t, err := scanTurn(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, t)
-	}
-	return out, rows.Err()
+	return s.queryTurns(ctx, `SELECT `+turnCols+` FROM turns WHERE id > ? ORDER BY id ASC LIMIT ?`, sinceTurnID, limit)
 }
 
 func (s *Store) AppendTranscript(ctx context.Context, item TranscriptItem) (int64, error) {
@@ -1816,6 +1833,28 @@ func (s *Store) AppendTranscript(ctx context.Context, item TranscriptItem) (int6
 	return res.LastInsertId()
 }
 
+func scanTranscript(row interface{ Scan(...any) error }) (TranscriptItem, error) {
+	var it TranscriptItem
+	var tool, raw sql.NullString
+	err := row.Scan(&it.ID, &it.TurnID, &it.AgentID, &it.ItemSeq, &it.Kind, &tool, &it.ExitCode, &it.ContentText, &raw, &it.CreatedAt)
+	it.ToolName = tool.String
+	it.RawJSON = raw.String
+	return it, err
+}
+
+func collectTranscript(rows *sql.Rows) ([]TranscriptItem, error) {
+	defer rows.Close()
+	var items []TranscriptItem
+	for rows.Next() {
+		it, err := scanTranscript(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, it)
+	}
+	return items, rows.Err()
+}
+
 func (s *Store) GetTranscriptItems(ctx context.Context, turnID int64) ([]TranscriptItem, error) {
 	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT id, turn_id, agent_id, item_seq, kind, tool_name, exit_code, content_text, raw_json, created_at
@@ -1823,31 +1862,14 @@ func (s *Store) GetTranscriptItems(ctx context.Context, turnID int64) ([]Transcr
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []TranscriptItem
-	for rows.Next() {
-		var it TranscriptItem
-		var tn, raw sql.NullString
-		var ec sql.NullInt64
-		if err := rows.Scan(&it.ID, &it.TurnID, &it.AgentID, &it.ItemSeq, &it.Kind, &tn, &ec, &it.ContentText, &raw, &it.CreatedAt); err != nil {
-			return nil, err
-		}
-		it.ToolName = tn.String
-		it.RawJSON = raw.String
-		if ec.Valid {
-			v := int(ec.Int64)
-			it.ExitCode = &v
-		}
-		out = append(out, it)
-	}
-	return out, rows.Err()
+	return collectTranscript(rows)
 }
 
 func (s *Store) GetTranscriptItemsBefore(ctx context.Context, turnID, beforeID int64, limit int) ([]TranscriptItem, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	q := `SELECT id, turn_id, agent_id, item_seq, kind, tool_name, exit_code, content_text, created_at
+	q := `SELECT id, turn_id, agent_id, item_seq, kind, tool_name, exit_code, content_text, NULL, created_at
 		FROM transcript_items WHERE turn_id = ?`
 	args := []any{turnID}
 	if beforeID > 0 {
@@ -1860,44 +1882,18 @@ func (s *Store) GetTranscriptItemsBefore(ctx context.Context, turnID, beforeID i
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []TranscriptItem
-	for rows.Next() {
-		var it TranscriptItem
-		var tn sql.NullString
-		var ec sql.NullInt64
-		if err := rows.Scan(&it.ID, &it.TurnID, &it.AgentID, &it.ItemSeq, &it.Kind, &tn, &ec, &it.ContentText, &it.CreatedAt); err != nil {
-			return nil, err
-		}
-		it.ToolName = tn.String
-		if ec.Valid {
-			v := int(ec.Int64)
-			it.ExitCode = &v
-		}
-		out = append(out, it)
-	}
-	return out, rows.Err()
+	return collectTranscript(rows)
 }
 
 func (s *Store) GetTranscriptItemByID(ctx context.Context, itemID int64) (*TranscriptItem, error) {
-	var it TranscriptItem
-	var tn, raw sql.NullString
-	var ec sql.NullInt64
-	err := s.rdb.QueryRowContext(ctx, `
-		SELECT id, turn_id, agent_id, item_seq, kind, tool_name, exit_code, content_text, raw_json, created_at
-		FROM transcript_items WHERE id = ?`, itemID).
-		Scan(&it.ID, &it.TurnID, &it.AgentID, &it.ItemSeq, &it.Kind, &tn, &ec, &it.ContentText, &raw, &it.CreatedAt)
+	it, err := scanTranscript(s.rdb.QueryRowContext(ctx, `
+ SELECT id, turn_id, agent_id, item_seq, kind, tool_name, exit_code, content_text, raw_json, created_at
+ FROM transcript_items WHERE id = ?`, itemID))
 	if err == sql.ErrNoRows {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
-	}
-	it.ToolName = tn.String
-	it.RawJSON = raw.String
-	if ec.Valid {
-		v := int(ec.Int64)
-		it.ExitCode = &v
 	}
 	return &it, nil
 }
@@ -1927,7 +1923,7 @@ func (s *Store) searchTranscript(ctx context.Context, agentID string, turnID *in
 	ftsQuery := quoteFTS5Query(query)
 	q := `
 		SELECT ti.id, ti.turn_id, ti.agent_id, ti.item_seq, ti.kind, ti.tool_name, ti.exit_code,
-		       snippet(transcript_fts, 3, '[', ']', '...', 16), ti.created_at
+		       snippet(transcript_fts, 3, '[', ']', '...', 16), NULL, ti.created_at
 		FROM transcript_fts f
 		JOIN transcript_items ti ON ti.id = f.rowid
 		WHERE transcript_fts MATCH ?`
@@ -1951,23 +1947,7 @@ func (s *Store) searchTranscript(ctx context.Context, agentID string, turnID *in
 	if err != nil {
 		return nil, fmt.Errorf("fts search: %w", err)
 	}
-	defer rows.Close()
-	var out []TranscriptItem
-	for rows.Next() {
-		var it TranscriptItem
-		var tn sql.NullString
-		var ec sql.NullInt64
-		if err := rows.Scan(&it.ID, &it.TurnID, &it.AgentID, &it.ItemSeq, &it.Kind, &tn, &ec, &it.ContentText, &it.CreatedAt); err != nil {
-			return nil, err
-		}
-		it.ToolName = tn.String
-		if ec.Valid {
-			v := int(ec.Int64)
-			it.ExitCode = &v
-		}
-		out = append(out, it)
-	}
-	return out, rows.Err()
+	return collectTranscript(rows)
 }
 
 func (s *Store) RecordFileTouch(ctx context.Context, turnID int64, agentID, filePath, op string) error {

@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
+
 	"sync"
 
 	"github.com/aed-runtime/aed/internal/config"
@@ -110,8 +110,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	defer hb.Close()
 
 	// 5. Wire Pool, Reconciler, MCP Server
-	d.mcpSrv = mcp.New(d.cfg, st, hb, nil, nil)
-	d.pool = harness.NewPool(d.cfg, st, hb, d.paths, d.mcpSrv, d.aedBinPath)
+	d.pool = harness.NewPool(d.cfg, st, hb, d.paths, nil, d.aedBinPath)
 	gitSampler := func(gctx context.Context, ag store.Agent) (*store.GitAnchor, error) {
 		var sshArgs []string
 		if ac, ok := d.cfg.Agents[ag.ID]; ok {
@@ -127,6 +126,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.rec.SetOnAgentExpired(d.pool.HandleAgentExpired)
 	d.pool.SetPermissionForwarder(d.broadcastPermissionRequest)
 
+	// Recover before suspending children and recomputing static budgets.
+	affected, err := st.MarkInterruptedRunningTurns(runCtx)
+	if err != nil {
+		return fmt.Errorf("recover interrupted turns: %w", err)
+	}
+	for id, turn := range affected {
+		d.rec.SetRecoveryNotice(id, turn)
+	}
 	// 6. Suspend persisted agents that have no runtime config (such as dynamic
 	// spawned children from a previous instance) before scheduling or master checks.
 	if err := d.suspendUnconfiguredAgents(runCtx); err != nil {
@@ -140,11 +147,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-
 	}
-	if snap, err := json.Marshal(map[string]any{"holder": masterLease.Holder, "epoch": masterLease.Epoch}); err == nil {
-		_ = hb.PublishRetained("sys/instance/master", snap)
-	}
+	hb.PublishMaster(masterLease)
 
 	// 8. Open worker-only mcp.sock BEFORE starting autostart agents so mcp-stdio children can connect immediately (P0-4)
 	_ = os.Remove(d.paths.MCPSock)
@@ -180,26 +184,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 	acceptLoop(mcpLn, true)
 
 	// 9. Register all configured static agents & start autostart=true agents (dock at Idle, 0 tokens)
-	for id, ac := range d.cfg.Agents {
-		wtPath := d.cfg.Instance.WorkspaceAbs
-		if ac.Host != "" && ac.Host != "local" {
-			wtPath = ac.RemoteWorkspace
-		} else if ac.Worktree == "isolated" {
-			wtPath = filepath.Join(d.paths.WorktreesDir, id)
-		}
-		if err := st.UpsertAgent(runCtx, store.Agent{
-			ID:           id,
-			Preset:       ac.Preset,
-			Host:         ac.Host,
-			WorktreeMode: ac.Worktree,
-			WorktreePath: wtPath,
-			State:        "stopped",
-			Capabilities: ac.Capabilities,
-			MaxTurns:     ac.MaxTurns,
-		}); err != nil {
-			return err
-		}
-		if err := st.ApplyWatch(runCtx, id, ac.Subscriptions, nil, nil); err != nil {
+	for id := range d.cfg.Agents {
+		if err := d.pool.RegisterStatic(runCtx, id); err != nil {
 			return err
 		}
 	}

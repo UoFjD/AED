@@ -230,8 +230,8 @@ func TestACPLifecycleNoUnsolicitedUpdatesPivotReplayAndBackgroundSummary(t *test
 	if _, err := ctl.MasterSet(ctx, "lsu"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ctl.ACPPrompt(ctx, "after pivot", nil); err != nil {
-		t.Fatal(err)
+	if out, err := ctl.ACPPrompt(ctx, "after pivot", nil); err != nil || out.AgentID != "lsu" {
+		t.Fatal(out, err)
 	}
 
 	c2, close2 := startACPFrontend(t, paths.RunSock)
@@ -310,7 +310,8 @@ func TestPermissionRoundTrip(t *testing.T) {
 				}
 				resp, updates := c.readUntilID(t, 2)
 				text := strings.Join(updates, "")
-				if resp["error"] != nil || !strings.Contains(text, "reject_once") || strings.Contains(text, "allow_once") != (mode == "selected") {
+				inside, outside, ok := strings.Cut(text, " out=")
+				if resp["error"] != nil || !ok || !strings.Contains(outside, "reject_once") || strings.Contains(inside, "allow_once") != (mode == "selected") || strings.Contains(inside, "reject_once") != (mode != "selected") {
 					t.Fatalf("execution result %s", text)
 				}
 			}
@@ -365,7 +366,7 @@ func TestHistoryAcrossWorkerPagesAndPivot(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		if e = s.EndTurn(ctx, tr.ID, nil, 0, 0, 0, "end_turn"); e != nil {
+		if _, e = s.EndTurn(ctx, tr.ID, nil, 0, 0, 0, "end_turn"); e != nil {
 			t.Fatal(e)
 		}
 	}

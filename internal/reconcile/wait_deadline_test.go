@@ -354,3 +354,20 @@ func TestMissingObligationStillTimesOut(t *testing.T) {
 		}
 	}
 }
+
+func TestAwaitOverlappingEvidenceInSequence(t *testing.T) {
+	s, r, _ := newWaitDeadlineFixture(t)
+	insertTimedEvent(t, s, "bus/test", "ext:ci", 8, 1)
+	insertTimedEvent(t, s, "inbox/master", "human:acp", 8, 2)
+	insertTimedEvent(t, s, "sys/obligation/x", "agent:arch", 8, 3)
+	insertTimedEvent(t, s, "sys/obligation/x", "agent:w", 0, 4)
+	insertTimedEvent(t, s, "bus/zero", "ext:ci", 0, 5)
+	insertTimedEvent(t, s, "bus/test", "ext:ci", 8, 6)
+	if e := s.OpenObligation(t.Context(), store.Obligation{ID: "x", Issuer: "arch", Assignee: "w", Status: "blocked", UpdatedSeq: 4}); e != nil {
+		t.Fatal(e)
+	}
+	ok, evs, to := r.evalWaitPredicate(t.Context(), store.Wait{AgentID: "arch", AnyFilters: []string{"#"}, AllFilters: []string{"bus/#", "bus/test"}, ObligationIDs: []string{"x", "x"}}, 7)
+	if !ok || to || len(evs) != 3 || evs[0].Seq != 1 || evs[1].Seq != 4 || evs[2].Seq != 6 {
+		t.Fatal(evs, ok, to)
+	}
+}

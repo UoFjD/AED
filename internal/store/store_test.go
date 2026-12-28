@@ -69,7 +69,14 @@ func TestStoreLeasesMonotonicEpochAndTurnRAII(t *testing.T) {
 	now := time.Now().UnixMilli()
 
 	// Acquire turn lease
-	turnID := int64(7)
+	if err := st.UpsertAgent(ctx, store.Agent{ID: "lsu", State: "running", MaxTurns: 10}); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := st.StartTurn(ctx, "lsu", nil, 8, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turnID := turn.ID
 	l1, granted, err := st.AcquireLease(ctx, "lock/rtl/lsu", "lsu", "turn", &turnID, 0, now)
 	if err != nil || !granted {
 		t.Fatalf("AcquireLease 1 failed: granted=%v err=%v", granted, err)
@@ -88,9 +95,12 @@ func TestStoreLeasesMonotonicEpochAndTurnRAII(t *testing.T) {
 	}
 
 	// RAII turn release clears holder but preserves monotonic epoch
-	released, err := st.ReleaseTurnLeases(ctx, "lsu")
-	if err != nil || len(released) != 1 || released[0] != "lock/rtl/lsu" {
-		t.Fatalf("ReleaseTurnLeases = %v, %v", released, err)
+	if _, err := st.EndTurn(ctx, turnID, nil, 0, 0, 0, "end_turn"); err != nil {
+		t.Fatal(err)
+	}
+	released, err := st.GetLease(ctx, "lock/rtl/lsu")
+	if err != nil || released.Holder != "" || released.Epoch != 1 {
+		t.Fatalf("release = %+v, %v", released, err)
 	}
 
 	// Next acquire must get epoch == 2
@@ -269,13 +279,14 @@ func TestRecoverLeaseAfterCrashBetweenEndAndRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := s.AcquireLease(ctx, "slot", "arch", "turn", &turn.ID, 0, time.Now().UnixMilli()); err != nil || !ok {
-		t.Fatal(err)
-	}
 	if _, err := s.ForceSetMaster(ctx, "arch"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.EndTurn(ctx, turn.ID, nil, 0, 0, 0, "end_turn"); err != nil {
+	if _, err := s.EndTurn(ctx, turn.ID, nil, 0, 0, 0, "end_turn"); err != nil {
+		t.Fatal(err)
+	}
+	// Recreate the legacy crash window after completion.
+	if _, ok, err := s.AcquireLease(ctx, "slot", "arch", "turn", &turn.ID, 0, time.Now().UnixMilli()); err != nil || !ok {
 		t.Fatal(err)
 	}
 	if _, err := s.MarkInterruptedRunningTurns(ctx); err != nil {

@@ -44,10 +44,7 @@ func writeStatusVerbose(w io.Writer, st *daemon.StatusResult) {
 		a := st.Adapters[ag.ID]
 		av, ok := agents[ag.ID]
 		if !ok {
-			av.RemainingTurns = ag.MaxTurns - ag.TurnsUsed
-			if av.RemainingTurns < 0 {
-				av.RemainingTurns = 0
-			}
+			av.RemainingTurns = ag.RemainingTurns()
 		}
 		requested := "(none)"
 		if a.RequestedModel != "" {

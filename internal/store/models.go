@@ -37,6 +37,9 @@ type Agent struct {
 	CreatedAt        int64    `json:"created_at"`
 }
 
+// RemainingTurns is the visible balance. SQLite retains signed allocation debt.
+func (a Agent) RemainingTurns() int { return max(0, a.MaxTurns-a.TurnsUsed) }
+
 type Event struct {
 	Seq             int64      `json:"seq"`
 	Topic           string     `json:"topic"`

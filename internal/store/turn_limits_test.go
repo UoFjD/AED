@@ -16,7 +16,7 @@ func TestWakeCannotConsumeEventsAfterCapReduced(t *testing.T) {
 	}
 	// The scheduler evaluated a hit under the old cap just before the change.
 	p := store.WakeCommitParams{AgentID: "arch", WaitID: "w", AdvanceWakeSeq: 7}
-	if err := st.AdjustAgentTurns(ctx, "arch", 0, -1, nil); err != nil {
+	if err := st.AdjustStaticTurnLimits(ctx, map[string]int{"arch": -1}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.CommitWakeTurn(ctx, p); err == nil {
@@ -26,7 +26,7 @@ func TestWakeCannotConsumeEventsAfterCapReduced(t *testing.T) {
 	if err != nil || ag.LastWakeEvalSeq != 0 {
 		t.Fatal(ag, err)
 	}
-	if err := st.AdjustAgentTurns(ctx, "arch", 0, 1, nil); err != nil {
+	if err := st.AdjustStaticTurnLimits(ctx, map[string]int{"arch": 1}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.CommitWakeTurn(ctx, p); err != nil {

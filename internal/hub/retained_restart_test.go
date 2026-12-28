@@ -73,7 +73,7 @@ func TestHubRestartRepublishesRetainedSnapshotsWithoutDuplicateEvents(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := st.EndTurn(ctx, turn.ID, nil, 0, 0, 0, "end_turn"); err != nil {
+	if _, err := st.EndTurn(ctx, turn.ID, nil, 42, 0, 0, "end_turn"); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := st.UpsertSlotCAS(ctx, "build/state", 0, `{"phase":"ok"}`, "initial state", "agent:arch", &turn.ID); err != nil {

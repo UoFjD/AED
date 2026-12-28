@@ -181,10 +181,7 @@ func (h *Hub) restoreRetained(ctx context.Context) error {
 		return fmt.Errorf("restore retained master: %w", err)
 	}
 	if err == nil && lease.Holder != "" {
-		payload, _ := json.Marshal(map[string]any{"holder": lease.Holder, "epoch": lease.Epoch})
-		if err := h.PublishRetained("sys/instance/master", payload); err != nil {
-			log.Printf("hub: mqtt retained broadcast failed topic=%q error=%v", "sys/instance/master", err)
-		}
+		h.PublishMaster(lease)
 	}
 
 	agents, err := h.store.ListAgents(ctx)
@@ -200,21 +197,23 @@ func (h *Hub) restoreRetained(ctx context.Context) error {
 		if len(turns) > 0 {
 			turnID = turns[0].ID
 		}
-		payload, err := json.Marshal(map[string]any{
-			"agent":              ag.ID,
-			"state":              ag.State,
-			"turn_id":            turnID,
-			"context_tokens_est": ag.ContextTokensEst,
-		})
-		if err != nil {
-			log.Printf("hub: retained snapshot encode failed topic=%q error=%v", "sys/agent/"+ag.ID+"/state", err)
-			continue
-		}
-		if err := h.PublishStateRetained(ag.ID, payload); err != nil {
-			log.Printf("hub: mqtt retained broadcast failed topic=%q error=%v", "sys/agent/"+ag.ID+"/state", err)
-		}
+		h.PublishTurnState(ag.ID, ag.State, turnID, ag.ContextTokensEst)
 	}
 	return nil
+}
+
+func (h *Hub) PublishMaster(l *store.Lease) {
+	snap, _ := json.Marshal(map[string]any{"holder": l.Holder, "epoch": l.Epoch})
+	if err := h.PublishRetained("sys/instance/master", snap); err != nil {
+		log.Printf("publish master snapshot: %v", err)
+	}
+}
+
+func (h *Hub) PublishTurnState(id, state string, turnID int64, tokens int) {
+	b, _ := json.Marshal(map[string]any{"agent": id, "state": state, "turn_id": turnID, "context_tokens_est": tokens})
+	if err := h.PublishStateRetained(id, b); err != nil {
+		log.Printf("publish agent %s snapshot: %v", id, err)
+	}
 }
 
 func (h *Hub) Close() error {

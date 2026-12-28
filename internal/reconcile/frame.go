@@ -109,10 +109,7 @@ func renderKernelFrame(d frameData) string {
 		b.WriteString("</aed-kernel-orientation>\n\n")
 	}
 
-	turnsLeft := d.Agent.MaxTurns - d.Agent.TurnsUsed
-	if turnsLeft < 0 {
-		turnsLeft = 0
-	}
+	turnsLeft := d.Agent.RemainingTurns()
 	b.WriteString(fmt.Sprintf(`<aed-kernel-frame agent="%s" turn="%d" seq_now="%d" grounding_ttl="%d/%d" turns_left="%d/%d">`+"\n",
 		d.Agent.ID, d.TurnNumber, d.SeqNow, d.InheritedTTL, d.MaxTTL, turnsLeft, d.Agent.MaxTurns))
 

@@ -295,7 +295,7 @@ func cmdStatus(args []string) error {
 	fmt.Fprintln(tw, "AGENT\tPRESET\tSTATE\tTURNS\tHOST\tWORKTREE\tBRANCH")
 	for _, ag := range st.Agents {
 		state := ag.State
-		if state == "idle" && ag.ParentID == "" && ag.TurnsUsed >= ag.MaxTurns {
+		if state == "idle" && ag.ParentID == "" && ag.RemainingTurns() == 0 {
 			state = "idle (max_turns)"
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%d/%d\t%s\t%s\t%s\n",

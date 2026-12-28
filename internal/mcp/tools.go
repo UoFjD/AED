@@ -624,7 +624,7 @@ func (s *Server) toolLease(ctx context.Context, ag *store.Agent, raw json.RawMes
 }
 
 func (s *Server) toolSpawn(ctx context.Context, ag *store.Agent, raw json.RawMessage) (any, error) {
-	allowed, forkOnly, maxChildren := config.ParseSpawnCap(ag.Capabilities)
+	allowed, forkOnly, _ := config.ParseSpawnCap(ag.Capabilities)
 	if !allowed {
 		return nil, fmt.Errorf("[EPERM] agent %q is not authorized to spawn", ag.ID)
 	}
@@ -653,22 +653,8 @@ func (s *Server) toolSpawn(ctx context.Context, ag *store.Agent, raw json.RawMes
 		return nil, err
 	}
 
-	// Concurrency slot quota (max_children) including slots already delegated to active children
-	activeChildren, err := s.store.ListActiveChildren(ctx, ag.ID)
-	if err != nil {
+	if err := s.store.CheckSpawnSlots(ctx, ag, req.Name, req.Capabilities); err != nil {
 		return nil, err
-	}
-	usedSlots := 0
-	for _, ch := range activeChildren {
-		usedSlots++
-		if _, _, chSub := config.ParseSpawnCap(ch.Capabilities); chSub > 0 {
-			usedSlots += chSub
-		}
-	}
-	_, _, childSubSlots := config.ParseSpawnCap(req.Capabilities)
-	if usedSlots+1+childSubSlots > maxChildren {
-		return nil, fmt.Errorf("[EQUOTA] spawning %q exceeds max_children=%d (used_slots=%d, requested=%d)",
-			req.Name, maxChildren, usedSlots, 1+childSubSlots)
 	}
 
 	// Atomic turn quota allocation from parent's remaining budget
@@ -684,8 +670,7 @@ func (s *Server) toolSpawn(ctx context.Context, ag *store.Agent, raw json.RawMes
 	}
 	res, err := s.spawner.Spawn(ctx, ag.ID, req)
 	if err != nil {
-		_ = s.store.AdjustAgentTurns(ctx, ag.ID, 0, req.MaxTurns, nil)
-		return nil, err
+		return nil, errors.Join(err, s.store.RefundFailedSpawn(ctx, ag.ID, req.MaxTurns))
 	}
 
 	if req.InitialPrompt != "" {

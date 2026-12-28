@@ -142,16 +142,6 @@ func (r *Reconciler) SetRecoveryNotice(agentID string, prevTurn int64) {
 
 func (r *Reconciler) Start(ctx context.Context) error {
 	r.baseCtx, r.cancel = context.WithCancel(ctx)
-	// P0-3 crash recovery: mark any leftover 'running' turns from a prior crash as interrupted
-	// so affected agents get recovery-notice without blindly re-running partial side effects.
-	affected, err := r.store.MarkInterruptedRunningTurns(ctx)
-	if err != nil {
-		r.cancel()
-		return fmt.Errorf("recover interrupted turns: %w", err)
-	}
-	for aid, tid := range affected {
-		r.SetRecoveryNotice(aid, tid)
-	}
 	r.wg.Add(1)
 	go r.loop()
 	r.TriggerReconcile()
@@ -288,7 +278,7 @@ func masterEligibilityError(masterID string, agents []store.Agent) error {
 		if ag.State == "stopped" {
 			return fmt.Errorf("no eligible master (master %q is stopped)", masterID)
 		}
-		if ag.TurnsUsed >= ag.MaxTurns {
+		if ag.RemainingTurns() == 0 {
 			return fmt.Errorf("no eligible master (master %q exhausted max_turns)", masterID)
 		}
 		return nil
@@ -425,21 +415,34 @@ func (r *Reconciler) reconcileOnce() {
 		return
 	}
 
-	// Expire temporary spawned agents
+	// One retirement path for wall-clock expiry and exhausted children.
 	for i, ag := range agents {
-		if ag.State != "stopped" && ag.ExpiresAt != nil && *ag.ExpiresAt <= now {
-			r.mu.Lock()
-			_, running := r.activeTurns[ag.ID]
-			cb := r.onAgentExpired
-			r.mu.Unlock()
-			if !running {
-				agents[i].State = "stopped"
-				_ = r.store.CancelWaitsForAgent(ctx, ag.ID)
-				_ = r.store.UpdateAgentState(ctx, ag.ID, "stopped")
-				if cb != nil {
-					cb(ctx, ag)
-				}
+		if ag.ParentID == "" || ag.State == "stopped" || (ag.RemainingTurns() > 0 && (ag.ExpiresAt == nil || *ag.ExpiresAt > now)) {
+			continue
+		}
+		r.mu.Lock()
+		_, running := r.activeTurns[ag.ID]
+		cb := r.onAgentExpired
+		r.mu.Unlock()
+		if running {
+			continue
+		}
+		agents[i].State = "stopped"
+		stopped, e := r.store.ExpireChild(ctx, ag.ID, now)
+		if e != nil {
+			fmt.Fprintf(os.Stderr, "aed: expire %s: %v\n", ag.ID, e)
+			continue
+		}
+		if stopped {
+			if cb != nil {
+				cb(ctx, ag)
 			}
+			var lastID int64
+			if latest, e := r.store.ListTurns(ctx, ag.ID, 1); e == nil && len(latest) > 0 {
+				lastID = latest[0].ID
+			}
+			r.hub.PublishTurnState(ag.ID, "stopped", lastID, ag.ContextTokensEst)
+			r.TriggerReconcile()
 		}
 	}
 
@@ -473,19 +476,7 @@ func (r *Reconciler) reconcileOnce() {
 			anyRunning = true
 			continue
 		}
-		if ag.TurnsUsed >= ag.MaxTurns {
-			if ag.ParentID == "" {
-				// Static agents pause in place at max_turns; only dynamic agents expire.
-				continue
-			}
-			_ = r.store.UpdateAgentState(ctx, ag.ID, "stopped")
-			_ = r.store.CancelWaitsForAgent(ctx, ag.ID)
-			r.mu.Lock()
-			cb := r.onAgentExpired
-			r.mu.Unlock()
-			if cb != nil {
-				cb(ctx, ag)
-			}
+		if ag.RemainingTurns() == 0 {
 			continue
 		}
 
@@ -623,7 +614,7 @@ func (r *Reconciler) fireDebounce(agentID string) {
 	r.mu.Unlock()
 
 	ag, err := r.store.GetAgent(ctx, agentID)
-	if err != nil || ag.State != "idle" || ag.TurnsUsed >= ag.MaxTurns {
+	if err != nil || ag.State != "idle" || ag.RemainingTurns() == 0 {
 		return
 	}
 	cand := r.evaluateAgent(ctx, *ag, time.Now().UnixMilli())
@@ -837,9 +828,9 @@ func (r *Reconciler) runCommittedTurn(
 	r.mu.Unlock()
 
 	_ = r.store.UpdateAgentState(ctx, ag.ID, "running")
-	r.publishState(ag.ID, "running", turn.ID, ag.ContextTokensEst)
+	r.hub.PublishTurnState(ag.ID, "running", turn.ID, ag.ContextTokensEst)
 
-	activeObls := r.activeObligationsFor(ctx, ag.ID)
+	activeObls, _ := r.store.ActiveObligations(ctx, ag.ID)
 	activeLeases, _ := r.store.ListActiveLeases(ctx, ag.ID)
 	unreadPassive, _ := r.store.CountUnreadInbox(ctx, ag.ID)
 
@@ -952,36 +943,19 @@ func (r *Reconciler) runCommittedTurn(
 		if r.gitSampler != nil {
 			gitEnd, _ = r.gitSampler(endCtx, ag)
 		}
-		_ = r.store.EndTurn(endCtx, turn.ID, gitEnd, out.InputTokens, out.CachedTokens, out.OutputTokens, out.StopReason)
-		estTok := out.InputTokens + out.OutputTokens
-		_ = r.store.AdjustAgentTurns(endCtx, ag.ID, 1, 0, &estTok)
-		_, _ = r.store.ReleaseTurnLeases(endCtx, ag.ID)
-
-		// Refresh agent to check state (could have transitioned to fault or hit max_turns)
-		nextState := "idle"
-		exhausted := false
-		var latestAg *store.Agent
-		if latest, err := r.store.GetAgent(endCtx, ag.ID); err == nil {
-			latestAg = latest
-			if latest.State == "fault" || latest.State == "stopped" {
-				nextState = latest.State
-			} else if latest.ParentID != "" && latest.TurnsUsed >= latest.MaxTurns {
-				nextState = "stopped"
-				exhausted = true
-			}
-		}
-		_ = r.store.UpdateAgentState(endCtx, ag.ID, nextState)
-		r.publishState(ag.ID, nextState, turn.ID, estTok)
-		if exhausted && latestAg != nil {
-			_ = r.store.CancelWaitsForAgent(endCtx, ag.ID)
+		nextState, err := r.store.EndTurn(endCtx, turn.ID, gitEnd, out.InputTokens, out.CachedTokens, out.OutputTokens, out.StopReason)
+		if err != nil {
+			// Keep the running row for interrupted-turn recovery. Never report success.
+			fmt.Fprintf(os.Stderr, "aed: settle turn %d: %v\n", turn.ID, err)
 			r.mu.Lock()
-			cb := r.onAgentExpired
+			delete(r.activeTurns, ag.ID)
 			r.mu.Unlock()
-			if cb != nil {
-				cb(endCtx, *latestAg)
+			if hreq != nil {
+				hreq.done <- humanPromptResp{err: err}
 			}
+			return
 		}
-
+		r.hub.PublishTurnState(ag.ID, nextState, turn.ID, out.InputTokens+out.OutputTokens)
 		donePayload, _ := json.Marshal(map[string]any{
 			"turn_id":     turn.ID,
 			"stop_reason": out.StopReason,
@@ -1008,30 +982,6 @@ func (r *Reconciler) runCommittedTurn(
 		// Critical: immediately re-run Reconcile() to catch level-triggered events arriving mid-turn!
 		r.TriggerReconcile()
 	}()
-}
-
-func (r *Reconciler) activeObligationsFor(ctx context.Context, agentID string) []store.Obligation {
-	all, err := r.store.ListObligations(ctx, "", "")
-	if err != nil {
-		return nil
-	}
-	var out []store.Obligation
-	for _, o := range all {
-		if (o.Status == "open" || o.Status == "claimed") && (o.Assignee == agentID || o.Issuer == agentID) {
-			out = append(out, o)
-		}
-	}
-	return out
-}
-
-func (r *Reconciler) publishState(agentID, state string, turnID int64, ctxTokens int) {
-	b, _ := json.Marshal(map[string]any{
-		"agent":              agentID,
-		"state":              state,
-		"turn_id":            turnID,
-		"context_tokens_est": ctxTokens,
-	})
-	_ = r.hub.PublishStateRetained(agentID, b)
 }
 
 func (r *Reconciler) checkDeadlock(ctx context.Context, anyRunning bool) {

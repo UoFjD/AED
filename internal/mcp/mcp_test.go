@@ -422,3 +422,23 @@ func jsonNumber(n int64) string {
 	b, _ := json.Marshal(n)
 	return string(b)
 }
+
+type cancelledSpawn struct{ cancel context.CancelFunc }
+
+func (s cancelledSpawn) Spawn(ctx context.Context, _ string, _ mcp.SpawnRequest) (*mcp.SpawnResult, error) {
+	s.cancel()
+	return nil, ctx.Err()
+}
+func TestCancelledSpawnReturnsEntireAllocation(t *testing.T) {
+	srv, st, _, _, _, _ := setupMCP(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	srv.SetSpawner(cancelledSpawn{cancel})
+	if _, e := srv.CallTool(ctx, "arch", "aed_spawn", []byte(`{"name":"failed","mode":"codex","max_turns":10}`)); e == nil {
+		t.Fatal("unexpected spawn")
+	}
+	a, e := st.GetAgent(t.Context(), "arch")
+	if e != nil || a.MaxTurns != 100 {
+		t.Fatal(a, e)
+	}
+}

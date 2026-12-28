@@ -307,7 +307,7 @@ func TestPermissionAutoWorktreeAndDelegateDualRaceAndCrashRecovery(t *testing.T)
 		Agents: map[string]config.AgentConfig{
 			"auto_ag":  {ID: "auto_ag", Preset: "perm", Worktree: "isolated", PermissionMode: "auto_worktree", Host: "local", MaxTurns: 20},
 			"del_ag":   {ID: "del_ag", Preset: "perm", Worktree: "shared", PermissionMode: "delegate", Host: "local", MaxTurns: 20},
-			"crash_ag": {ID: "crash_ag", Preset: "crash", Worktree: "shared", PermissionMode: "deny", Host: "local", MaxTurns: 20},
+			"crash_ag": {ID: "crash_ag", Preset: "crash", Worktree: "shared", PermissionMode: "deny", Host: "local", MaxTurns: 20, Capabilities: []string{"spawn:max_children=1"}},
 		},
 	}
 
