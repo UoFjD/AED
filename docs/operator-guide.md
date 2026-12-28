@@ -106,6 +106,16 @@ cp -n "$AED_HOME/examples/aed.dogfood.toml" "$CFG"
 4. 下一批前检查 Worker 原分支是否已包含需要的变更。复用工作树不会自动同步主分支。失败时提供反例，仅返工相关任务。MA 通过一次 `aed_await` 对多个 ID 汇合的方法见[自举分工](dogfooding.md)。
 5. 里程碑和阻塞时向人汇报。长任务活跃期间约每 15 分钟简报一次，包含项目、批次、进展、证据、人工干预、下一步。无人运行的项目会话不会自行定时发消息。
 
+### Worker 已提交但责任未结清
+
+只监听 `bus/review/#` 收不到停摆告警。可另开终端运行 `"$AED" sub -c "$CFG" --since-seq 0 'irq/critical/#'`，将 0 换成派单前的序号。收到 `quiescent_deadlock` 时先核对 `orphan_obligations` 的当前状态。仍有有效等待时，告警本身可能不会唤醒主控。
+
+若 Worker 已空闲，核实原 Assignee、Wait、未提交变更及外部副作用，独立验收固定 SHA。提交或正常结束一轮都不能证明履约。确认仅漏结单且原责任仍未结清后，向 `inbox/<原 Assignee>` 发一次定向消息，附原 ID、SHA 和验收结果。此操作可能消耗一轮额度。
+
+> Settle only obligation <ID> for commit <SHA>. Independent verification: <results>. Recheck ownership and state. If already terminal, take no action. If still assigned to you and verified complete, resolve that ID only. Otherwise report the blocker. Do not edit files, rerun jobs, or create obligations.
+
+核对原 ID 的终态和原 Wait 的推进情况。若证据不全或仍有操作在途，先查明情况，不凭告警重派。
+
 ## 观测顺序
 
 `status --verbose` 的 `context_tokens_est` 是最近一次结算的 Turn 所报告的输入与输出 Token 之和。缓存读取另列，不额外相加。运行中可能仍显示上一轮的数值。它不能表示实时上下文占用、剩余窗口或费用。缺少用量报告时，零值也不能证明窗口为空。安排长任务时按文件范围分批，优先使用客户端明确提供的上下文用量和上限。
