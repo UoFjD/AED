@@ -342,3 +342,15 @@ func TestEvalWaitPredicateDoesNotSwallowDBErrorsAsTimeout(t *testing.T) {
 		}
 	})
 }
+
+func TestMissingObligationStillTimesOut(t *testing.T) {
+	_, rec, _ := newWaitDeadlineFixture(t)
+	dl := int64(100)
+	w := store.Wait{AgentID: "arch", ObligationIDs: []string{"missing"}, DeadlineMS: &dl}
+	for _, now := range []int64{99, 100} {
+		matched, _, timedOut := rec.evalWaitPredicate(t.Context(), w, now)
+		if matched != (now >= dl) || timedOut != matched {
+			t.Fatalf("now=%d matched=%t timeout=%t", now, matched, timedOut)
+		}
+	}
+}

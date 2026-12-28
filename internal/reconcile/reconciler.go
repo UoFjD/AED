@@ -583,7 +583,7 @@ func (r *Reconciler) evalWaitPredicate(ctx context.Context, w store.Wait, now in
 		return false, nil, false
 	}
 	if deadlinePassed {
-		eligible := make([]store.Event, 0, len(sinceEvs))
+		eligible := sinceEvs[:0]
 		for _, ev := range sinceEvs {
 			if ev.CreatedAt <= cutoff {
 				eligible = append(eligible, ev)
@@ -651,6 +651,9 @@ func (r *Reconciler) evalWaitPredicate(ctx context.Context, w store.Wait, now in
 	if hasObl {
 		for _, oid := range w.ObligationIDs {
 			o, err := r.store.GetObligation(ctx, oid)
+			if err == store.ErrNotFound {
+				return notMatched()
+			}
 			if err != nil {
 				return false, nil, false
 			}
