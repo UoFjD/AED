@@ -138,3 +138,21 @@ func TestPermissionSelectionIsOneShot(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPArgumentsDoNotEstablishExecutionDirectory(t *testing.T) {
+	wt := t.TempDir()
+	// An MCP tool's own arguments describe its input, not the adapter's cwd.
+	input := map[string]any{
+		"ServerName": "aed",
+		"ToolName":   "aed_inspect",
+		"Arguments":  map[string]any{"uri": "aed://proc", "cwd": wt},
+	}
+	req := harness.PermissionParams{ToolCall: harness.ToolCallInfo{Kind: "execute", RawInput: input}}
+	if harness.EvaluateAutoWorktree(wt, req) {
+		t.Fatal("nested tool arguments authorized execution")
+	}
+	input["cwd"] = wt
+	if !harness.EvaluateAutoWorktree(wt, req) {
+		t.Fatal("adapter-supplied worktree directory not recognized")
+	}
+}
