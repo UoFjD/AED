@@ -179,3 +179,9 @@ Most of the detailed documentation is in Chinese. The [example configuration](ex
 - [Architecture](aed-design.md) · [MVP specification](aed-mvp-prd.md) · [Backlog and known limits](aed-backlog.md)
 
 For changes to AED itself, run `go test -count=1 -race ./...`, `go vet ./...` and the static build above. If you're adding a new way to tell whether a job is done, first check whether the job already told us.
+
+## License
+
+AED is licensed under the [BSD 2-Clause License](LICENSE). Third-party components retain their own terms. Include both `LICENSE` and [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) when distributing the Linux amd64 binary built above.
+
+For a different target, toolchain or dependency set, check `go version -m bin/aed` and refresh the notices from the corresponding upstream sources. Review embedded code too, particularly the third-party notices shipped by `modernc.org/sqlite` and `modernc.org/libc`. Separately installed agents and adapters have their own licenses.
