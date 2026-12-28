@@ -1601,36 +1601,19 @@ func (s *Store) ListPendingInterruptedTurns(ctx context.Context) ([]Turn, error)
 func (s *Store) AcknowledgeInterruptedTurn(ctx context.Context, turnID int64) (*Turn, error) {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	var status string
-	var ack sql.NullInt64
-	err := s.wdb.QueryRowContext(ctx, `SELECT status, acknowledged_at FROM turns WHERE id = ?`, turnID).Scan(&status, &ack)
-	if err == sql.ErrNoRows {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	if status != "interrupted" {
-		return nil, fmt.Errorf("[ESTALE] turn %d is not interrupted (status=%s)", turnID, status)
-	}
-	if ack.Valid {
-		return nil, fmt.Errorf("[ESTALE] turn %d already acknowledged", turnID)
-	}
-	res, err := s.wdb.ExecContext(ctx,
-		`UPDATE turns SET acknowledged_at = ? WHERE id = ? AND status = 'interrupted' AND acknowledged_at IS NULL`,
-		nowMS(), turnID)
-	if err != nil {
-		return nil, err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return nil, err
-	}
-	if n != 1 {
-		return nil, fmt.Errorf("[ESTALE] turn %d changed while acknowledging", turnID)
-	}
-	row := s.wdb.QueryRowContext(ctx, `SELECT `+turnCols+` FROM turns WHERE id = ?`, turnID)
+	row := s.wdb.QueryRowContext(ctx, `UPDATE turns SET acknowledged_at = ?
+		WHERE id = ? AND status = 'interrupted' AND acknowledged_at IS NULL RETURNING `+turnCols, nowMS(), turnID)
 	t, err := scanTurn(row)
+	if err == sql.ErrNoRows {
+		cur, err := s.GetTurn(ctx, turnID)
+		if err != nil {
+			return nil, err
+		}
+		if cur.AcknowledgedAt != nil {
+			return nil, fmt.Errorf("[ESTALE] turn %d already acknowledged", turnID)
+		}
+		return nil, fmt.Errorf("[ESTALE] turn %d is not interrupted (status=%s)", turnID, cur.Status)
+	}
 	if err != nil {
 		return nil, err
 	}
