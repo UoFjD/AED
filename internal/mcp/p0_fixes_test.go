@@ -19,7 +19,7 @@ func TestRealClaudeACPMCPServerDiscoverAndToolsCall(t *testing.T) {
 		t.Fatalf("server/discover returned error: %+v", carrier.Error)
 	}
 	b, _ := json.Marshal(carrier.Result)
-	if !strings.Contains(string(b), "2026-07-28") || !strings.Contains(string(b), `"tools"`) {
+	if !strings.Contains(string(b), `"resultType":"complete"`) || !strings.Contains(string(b), "2026-07-28") || !strings.Contains(string(b), `"tools"`) {
 		t.Fatalf("unexpected server/discover result: %s", string(b))
 	}
 

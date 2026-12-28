@@ -60,6 +60,7 @@ func (s *Server) dispatchMethod(ctx context.Context, agentID, method string, par
 	case "server/discover":
 		// MCP 2026-07-28 stateless discovery used by MCP-over-ACP adapters (e.g. claude-agent-acp)
 		return map[string]any{
+			"resultType":        "complete",
 			"supportedVersions": []string{"2026-07-28", "2024-11-05"},
 			"capabilities": map[string]any{
 				"tools": map[string]any{"listChanged": false},
