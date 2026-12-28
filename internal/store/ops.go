@@ -1468,41 +1468,18 @@ func (s *Store) MarkTurnRunning(ctx context.Context, turnID int64, gitStart *Git
 	return err
 }
 
-type turnCounts struct {
-	Total   int
-	Running int
-}
-
-func countTurns(ctx context.Context, q sqlQueryer) (turnCounts, error) {
-	var c turnCounts
-	err := q.QueryRowContext(ctx,
-		`SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0) FROM turns`).
-		Scan(&c.Total, &c.Running)
-	return c, err
-}
-
 func checkTurnLimit(ctx context.Context, q sqlQueryer, limit int) error {
 	if limit <= 0 {
 		return nil
 	}
-	c, err := countTurns(ctx, q)
-	if err != nil {
+	var n int
+	if err := q.QueryRowContext(ctx, "SELECT COUNT(*) FROM turns").Scan(&n); err != nil {
 		return err
 	}
-	if c.Total >= limit {
+	if n >= limit {
 		return fmt.Errorf("turn refused: instance max_total_turns=%d reached", limit)
 	}
 	return nil
-}
-
-// CountTurns returns the durable total turn count (including pending) and the
-// number of currently running turns from a single query.
-func (s *Store) CountTurns(ctx context.Context) (total, running int, err error) {
-	c, err := countTurns(ctx, s.rdb)
-	if err != nil {
-		return 0, 0, err
-	}
-	return c.Total, c.Running, nil
 }
 
 func (s *Store) CheckTurnLimit(ctx context.Context, limit int) error {
@@ -2014,4 +1991,10 @@ func (s *Store) SuspendUnconfiguredAgent(ctx context.Context, id string) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// CountTurns is for verbose diagnostics only. Quota checks need only COUNT(*).
+func (s *Store) CountTurns(ctx context.Context) (total, running int, err error) {
+	err = s.rdb.QueryRowContext(ctx, "SELECT COUNT(*), COUNT(*) FILTER (WHERE status='running') FROM turns").Scan(&total, &running)
+	return
 }

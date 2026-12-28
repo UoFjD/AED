@@ -9,22 +9,11 @@ import (
 	"github.com/aed-runtime/aed/internal/daemon"
 )
 
-func formatLimitCap(limit int) string {
-	if limit <= 0 {
-		return "unlimited"
-	}
-	return strconv.Itoa(limit)
-}
-
 func formatRemainingLimit(limit, used int) string {
 	if limit <= 0 {
 		return "unlimited"
 	}
-	rem := limit - used
-	if rem < 0 {
-		rem = 0
-	}
-	return strconv.Itoa(rem)
+	return strconv.Itoa(max(0, limit-used))
 }
 
 func writeStatusVerbose(w io.Writer, st *daemon.StatusResult) {
@@ -41,10 +30,10 @@ func writeStatusVerbose(w io.Writer, st *daemon.StatusResult) {
 	}
 	fmt.Fprintf(w, "  sqlite: bytes=%d\n", dbBytes)
 	fmt.Fprintf(w, "  limits: max_concurrent_turns=%s running_turns=%d remaining_concurrent_turns=%s max_total_turns=%s total_turns=%d remaining_total_turns=%s\n",
-		formatLimitCap(limits.MaxConcurrentTurns),
+		formatRemainingLimit(limits.MaxConcurrentTurns, 0),
 		limits.RunningTurns,
 		formatRemainingLimit(limits.MaxConcurrentTurns, limits.RunningTurns),
-		formatLimitCap(limits.MaxTotalTurns),
+		formatRemainingLimit(limits.MaxTotalTurns, 0),
 		limits.TotalTurns,
 		formatRemainingLimit(limits.MaxTotalTurns, limits.TotalTurns),
 	)
