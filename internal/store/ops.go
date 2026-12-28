@@ -312,17 +312,17 @@ func (s *Store) InsertFencedEvent(ctx context.Context, e Event, resource, caller
 // InsertFencedEventAndCreateWait atomically appends the event and replaces the
 // agent's armed wait in a single transaction. When armedAtOverride is nil the
 // wait anchors at the emitted event's sequence.
-func (s *Store) InsertFencedEventAndCreateWait(ctx context.Context, e Event, resource, caller string, w Wait, armedAtOverride *int64) (*Event, error) {
+func (s *Store) InsertFencedEventAndCreateWait(ctx context.Context, e Event, resource, caller string, w Wait, armedAtOverride *int64) (*Event, int64, error) {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 	tx, err := s.wdb.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer tx.Rollback()
 	ev, err := insertFencedEvent(ctx, tx, e, resource, caller)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if armedAtOverride != nil {
 		w.ArmedAtSeq = *armedAtOverride
@@ -330,12 +330,12 @@ func (s *Store) InsertFencedEventAndCreateWait(ctx context.Context, e Event, res
 		w.ArmedAtSeq = ev.Seq
 	}
 	if err := createWait(ctx, tx, w); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return ev, nil
+	return ev, w.ArmedAtSeq, nil
 }
 
 func scanEvent(sc interface{ Scan(...any) error }) (Event, error) {

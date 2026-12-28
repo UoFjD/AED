@@ -196,26 +196,22 @@ func (s *Server) toolAwait(ctx context.Context, ag *store.Agent, raw json.RawMes
 		if err != nil {
 			return nil, err
 		}
-		var armedAtOverride *int64
-		if in.SinceSeq != nil {
-			armedAtOverride = in.SinceSeq
-		}
-		res, err := s.hub.IngressAndArmWait(ctx, req, wait, armedAtOverride)
+		res, boundary, err := s.hub.IngressAndArmWait(ctx, req, wait, in.SinceSeq)
 		if err != nil {
 			return nil, err
 		}
 		emittedSeq = res.Event.Seq
 		emittedTTL = res.Event.GroundingTTL
-		if armedAtOverride != nil {
-			armedAt = *armedAtOverride
-		} else {
-			armedAt = emittedSeq
-		}
+		armedAt = boundary
 	} else {
 		if in.SinceSeq != nil {
 			armedAt = *in.SinceSeq
 		} else if !hasTurn {
-			armedAt, _ = s.store.LatestSeq(ctx)
+			var err error
+			armedAt, err = s.store.LatestSeq(ctx)
+			if err != nil {
+				return nil, fmt.Errorf("read await boundary: %w", err)
+			}
 		}
 		wait.ArmedAtSeq = armedAt
 		if err := s.store.CreateWait(ctx, wait); err != nil {

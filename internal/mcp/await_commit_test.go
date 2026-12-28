@@ -130,3 +130,37 @@ func TestAwaitEmitVisibleBeforeNotify(t *testing.T) {
 		})
 	}
 }
+
+func TestAwaitWithoutTurnPreservesWaitOnSeqError(t *testing.T) {
+	ctx := t.Context()
+	srv, st, _, tc, _, ws := setupMCP(t)
+	delete(tc.turns, "arch")
+	if err := st.CreateWait(ctx, store.Wait{ID: "prior", AgentID: "arch"}); err != nil {
+		t.Fatal(err)
+	}
+	paths, err := config.ResolvePaths(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", paths.StateDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// Break only LatestSeq in the temporary fixture. Wait writes still work.
+	if _, err = db.Exec("ALTER TABLE events RENAME TO unavailable_events"); err != nil {
+		t.Fatal(err)
+	}
+	args := map[string]any{"any_topics": []string{"bus/result"}, "timeout_sec": 30}
+	if _, err = callJSON(t, srv, "arch", "aed_await", args); err == nil {
+		t.Error("silently armed at zero")
+	}
+	waits, err := st.ListArmedWaits(ctx, "arch")
+	if err != nil || len(waits) != 1 || waits[0].ID != "prior" || tc.reconciles != 0 {
+		t.Fatalf("changed wait on error: %+v %v", waits, err)
+	}
+	args["since_seq"] = 0
+	if _, err = callJSON(t, srv, "arch", "aed_await", args); err != nil {
+		t.Fatal(err)
+	}
+}

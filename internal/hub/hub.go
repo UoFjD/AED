@@ -295,17 +295,17 @@ func (h *Hub) ingressInternal(ctx context.Context, req IngressRequest, skipOrigi
 
 // IngressAndArmWait atomically persists the event and replacement wait in one
 // SQLite transaction, broadcasting and notifying only after commit.
-func (h *Hub) IngressAndArmWait(ctx context.Context, req IngressRequest, w store.Wait, armedAtOverride *int64) (*IngressResult, error) {
+func (h *Hub) IngressAndArmWait(ctx context.Context, req IngressRequest, w store.Wait, armedAtOverride *int64) (*IngressResult, int64, error) {
 	ev, forwardMasterTopic, err := h.prepareIngress(ctx, req)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	inserted, err := h.store.InsertFencedEventAndCreateWait(ctx, ev, req.FenceResource, req.CallerAgentID, w, armedAtOverride)
+	inserted, armedAt, err := h.store.InsertFencedEventAndCreateWait(ctx, ev, req.FenceResource, req.CallerAgentID, w, armedAtOverride)
 	if err != nil {
-		return nil, fmt.Errorf("persist event and wait: %w", err)
+		return nil, 0, fmt.Errorf("persist event and wait: %w", err)
 	}
 	h.finishIngress(*inserted, req, forwardMasterTopic, false)
-	return &IngressResult{Event: *inserted}, nil
+	return &IngressResult{Event: *inserted}, armedAt, nil
 }
 
 func (h *Hub) inject(topic string, payload []byte, retain bool, userProps []packets.UserProperty) error {
