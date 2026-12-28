@@ -288,7 +288,7 @@ func masterEligibilityError(masterID string, agents []store.Agent) error {
 		if ag.State == "stopped" {
 			return fmt.Errorf("no eligible master (master %q is stopped)", masterID)
 		}
-		if ag.ParentID != "" && ag.TurnsUsed >= ag.MaxTurns {
+		if ag.TurnsUsed >= ag.MaxTurns {
 			return fmt.Errorf("no eligible master (master %q exhausted max_turns)", masterID)
 		}
 		return nil
