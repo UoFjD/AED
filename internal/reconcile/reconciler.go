@@ -561,19 +561,41 @@ func (r *Reconciler) evaluateAgent(ctx context.Context, ag store.Agent, now int6
 }
 
 func (r *Reconciler) evalWaitPredicate(ctx context.Context, w store.Wait, now int64) (matched bool, evs []store.Event, timedOut bool) {
+	deadlinePassed := false
+	var cutoff int64
 	if w.DeadlineMS != nil && now >= *w.DeadlineMS {
-		return true, nil, true
-	}
-
-	sinceEvs, err := r.store.ListAllEventsSince(ctx, w.ArmedAtSeq)
-	if err != nil {
-		return false, nil, false
+		deadlinePassed = true
+		cutoff = *w.DeadlineMS
 	}
 
 	hasAny := len(w.AnyFilters) > 0
 	hasAll := len(w.AllFilters) > 0
 	hasObl := len(w.ObligationIDs) > 0
 	if !hasAny && !hasAll && !hasObl {
+		if deadlinePassed {
+			return true, nil, true
+		}
+		return false, nil, false
+	}
+
+	sinceEvs, err := r.store.ListAllEventsSince(ctx, w.ArmedAtSeq)
+	if err != nil {
+		return false, nil, false
+	}
+	if deadlinePassed {
+		eligible := make([]store.Event, 0, len(sinceEvs))
+		for _, ev := range sinceEvs {
+			if ev.CreatedAt <= cutoff {
+				eligible = append(eligible, ev)
+			}
+		}
+		sinceEvs = eligible
+	}
+
+	notMatched := func() (bool, []store.Event, bool) {
+		if deadlinePassed {
+			return true, nil, true
+		}
 		return false, nil, false
 	}
 
@@ -602,7 +624,7 @@ func (r *Reconciler) evalWaitPredicate(ctx context.Context, w store.Wait, now in
 			}
 		}
 		if !anyHit {
-			return false, nil, false
+			return notMatched()
 		}
 	}
 
@@ -620,7 +642,7 @@ func (r *Reconciler) evalWaitPredicate(ctx context.Context, w store.Wait, now in
 				}
 			}
 			if !fHit {
-				return false, nil, false
+				return notMatched()
 			}
 		}
 	}
@@ -633,7 +655,16 @@ func (r *Reconciler) evalWaitPredicate(ctx context.Context, w store.Wait, now in
 				return false, nil, false
 			}
 			if o.Status != "resolved" && o.Status != "blocked" && o.Status != "cancelled" {
-				return false, nil, false
+				return notMatched()
+			}
+			if deadlinePassed && o.UpdatedSeq > 0 {
+				updEvs, err := r.store.GetEventsBySeqs(ctx, []int64{o.UpdatedSeq})
+				if err != nil {
+					return false, nil, false
+				}
+				if len(updEvs) > 0 && updEvs[0].CreatedAt > cutoff {
+					return notMatched()
+				}
 			}
 			// Collect corresponding obligation events from other actors (skip self-emitted open events)
 			for _, ev := range sinceEvs {
