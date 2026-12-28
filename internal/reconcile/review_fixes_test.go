@@ -96,28 +96,45 @@ func TestReconcilerHumanPromptDoesNotDropEarlierWakeEvent(t *testing.T) {
 	})
 }
 
-// Finding #11 (Important): Agent exhausting max_turns invokes onAgentExpired callback.
+// Finding #11 (Important): Dynamic spawned agent exhausting max_turns invokes onAgentExpired callback.
 func TestReconcilerMaxTurnsExhaustedInvokesOnAgentExpired(t *testing.T) {
 	agents := map[string]config.AgentConfig{
-		"arch": {
-			MaxTurns:      1,
-			Subscriptions: []config.SubscriptionConfig{{Filter: "inbox/arch", Wake: true}},
-		},
+		"arch": {},
 	}
-	_, hb, rec, _ := setupReconcilerEnv(t, 50, agents)
+	st, hb, rec, _ := setupReconcilerEnv(t, 50, agents)
 	ctx := context.Background()
+	addDynamicAgent(t, st, "dyn", "arch", 1, []config.SubscriptionConfig{{Filter: "inbox/dyn", Wake: true}})
+	if err := st.CreateWait(ctx, store.Wait{
+		ID: "w_dyn", AgentID: "dyn", ArmedAtSeq: 0, AnyFilters: []string{"bus/never"}, Status: "armed",
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	var expired atomic.Int32
 	rec.SetOnAgentExpired(func(ctx context.Context, ag store.Agent) {
-		if ag.ID == "arch" {
+		if ag.ID == "dyn" {
 			expired.Add(1)
 		}
 	})
 
-	_, _ = hb.Ingress(ctx, hub.IngressRequest{Topic: "inbox/arch", Sender: "human:cli", PayloadJSON: `{"go":1}`})
+	_, _ = hb.Ingress(ctx, hub.IngressRequest{Topic: "inbox/dyn", Sender: "human:cli", PayloadJSON: `{"go":1}`})
 	waitFor(t, 3*time.Second, "onAgentExpired called after max_turns exhausted", func() bool {
 		return expired.Load() >= 1
 	})
+	ag, err := st.GetAgent(ctx, "dyn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ag.State != "stopped" {
+		t.Fatalf("dynamic exhausted agent state = %q, want stopped", ag.State)
+	}
+	waits, err := st.ListArmedWaits(ctx, "dyn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(waits) != 0 {
+		t.Fatalf("dynamic exhausted agent kept armed waits: %+v", waits)
+	}
 }
 
 // Re-graded Important: Stopped agent's armed wait must NOT block quiescent deadlock detection.

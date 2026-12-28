@@ -288,7 +288,7 @@ func masterEligibilityError(masterID string, agents []store.Agent) error {
 		if ag.State == "stopped" {
 			return fmt.Errorf("no eligible master (master %q is stopped)", masterID)
 		}
-		if ag.TurnsUsed >= ag.MaxTurns {
+		if ag.ParentID != "" && ag.TurnsUsed >= ag.MaxTurns {
 			return fmt.Errorf("no eligible master (master %q exhausted max_turns)", masterID)
 		}
 		return nil
@@ -474,6 +474,10 @@ func (r *Reconciler) reconcileOnce() {
 			continue
 		}
 		if ag.TurnsUsed >= ag.MaxTurns {
+			if ag.ParentID == "" {
+				// Static agents pause in place at max_turns; only dynamic agents expire.
+				continue
+			}
 			_ = r.store.UpdateAgentState(ctx, ag.ID, "stopped")
 			_ = r.store.CancelWaitsForAgent(ctx, ag.ID)
 			r.mu.Lock()
@@ -956,7 +960,7 @@ func (r *Reconciler) runCommittedTurn(
 			latestAg = latest
 			if latest.State == "fault" || latest.State == "stopped" {
 				nextState = latest.State
-			} else if latest.TurnsUsed >= latest.MaxTurns {
+			} else if latest.ParentID != "" && latest.TurnsUsed >= latest.MaxTurns {
 				nextState = "stopped"
 				exhausted = true
 			}
