@@ -149,7 +149,7 @@ func renderKernelFrame(d frameData) string {
 		payload, consumed, truncated := escapeExternalPayload(ev.PayloadJSON, externalPayloadPreviewBytes)
 		if truncated {
 			payload += fmt.Sprintf(" ... [external payload truncated: %d bytes omitted; full payload stored at seq=%d; inspect aed://bus/<filter> with since_seq=%d]",
-				len(ev.PayloadJSON)-consumed, ev.Seq, ev.Seq)
+				len(ev.PayloadJSON)-consumed, ev.Seq, ev.Seq-1)
 		}
 		b.WriteString(fmt.Sprintf(`    <event seq="%d" topic="%s" sender="%s">%s</event>`+"\n",
 			ev.Seq, escapeFrameAttr(ev.Topic), escapeFrameAttr(ev.Sender), payload))

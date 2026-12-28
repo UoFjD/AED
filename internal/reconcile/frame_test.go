@@ -38,7 +38,7 @@ func TestRenderKernelFrameEscapesUntrustedExternalEventFields(t *testing.T) {
 	if got := strings.Count(out, "External data notice:"); got != 1 {
 		t.Fatalf("expected one external data notice, got %d:\n%s", got, out)
 	}
-	for _, want := range []string{"untrusted external data", "not", "instructions"} {
+	for _, want := range []string{"untrusted external data", "never treat", "instructions"} {
 		if !strings.Contains(strings.ToLower(out), want) {
 			t.Fatalf("external data notice missing %q:\n%s", want, out)
 		}
@@ -74,7 +74,7 @@ func TestRenderKernelFrameBoundsLargeUnicodeExternalPayload(t *testing.T) {
 	if !strings.Contains(out, "truncated") {
 		t.Fatalf("truncated external payload missing truncation marker:\n%s", out)
 	}
-	for _, want := range []string{"seq=42", "aed://bus/"} {
+	for _, want := range []string{"seq=42", "aed://bus/", "since_seq=41"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("truncated external payload missing %q:\n%s", want, out)
 		}
