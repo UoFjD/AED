@@ -236,6 +236,12 @@ func (h *Hub) Close() error {
 	return nil
 }
 
+// OnIngressEvent registers a callback that runs synchronously on the ingress
+// goroutine after the event is durably committed (and after the MQTT
+// broadcast attempt), with h.mu released. Callbacks run in registration order,
+// may be invoked concurrently by concurrent ingress calls, and may call Hub
+// methods or read the committed event back. A slow callback blocks its ingress
+// caller, so callbacks should stay nonblocking.
 func (h *Hub) OnIngressEvent(fn func(store.Event)) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
