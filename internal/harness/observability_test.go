@@ -298,3 +298,14 @@ func TestFormatToolCallTextAvoidsDuplicateTitle(t *testing.T) {
 		t.Fatalf("got duplicated tool call text %q, want %q", got, "go test ./...")
 	}
 }
+
+func TestMCPResultOnlyIndexesContent(t *testing.T) {
+	var u map[string]any
+	err := json.Unmarshal([]byte(`{"rawOutput":{"result":{"content":[{"type":"text","text":"receipt 42"}],"_meta":{"private":"keep out of search"}},"error":null}}`), &u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := extractToolOutputText(u); got != "receipt 42" {
+		t.Fatalf("projected MCP content: %q", got)
+	}
+}

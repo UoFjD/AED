@@ -442,7 +442,15 @@ func extractToolOutputText(u map[string]any) string {
 		b.WriteString(s)
 	}
 
-	if arr, ok := u["content"].([]any); ok {
+	// Some adapters put MCP content only in rawOutput.result. Keep
+	// transport metadata in raw evidence, outside searchable text.
+	arr, _ := u["content"].([]any)
+	if len(arr) == 0 {
+		ro, _ := u["rawOutput"].(map[string]any)
+		result, _ := ro["result"].(map[string]any)
+		arr, _ = result["content"].([]any)
+	}
+	if len(arr) > 0 {
 		for _, el := range arr {
 			m, ok := el.(map[string]any)
 			if !ok {
@@ -468,7 +476,6 @@ func extractToolOutputText(u map[string]any) string {
 	}
 
 	if rawOut := u["rawOutput"]; rawOut != nil {
-		_, rawOutIsString := rawOut.(string)
 		switch ro := rawOut.(type) {
 		case string:
 			if b.Len() == 0 && ro != "" {
@@ -481,19 +488,10 @@ func extractToolOutputText(u map[string]any) string {
 			if b.Len() == 0 {
 				if outStr, _ := ro["output"].(string); outStr != "" {
 					appendText(outStr)
+				} else if stdout, _ := ro["stdout"].(string); stdout != "" {
+					appendText(stdout)
 				} else if txtStr, _ := ro["text"].(string); txtStr != "" {
 					appendText(txtStr)
-				}
-			}
-		}
-		if b.Len() == 0 && !rawOutIsString {
-			if fallback, err := json.Marshal(rawOut); err == nil {
-				s := string(fallback)
-				if s != "" && s != "{}" && s != "null" && s != "[]" {
-					if len(s) > 2000 {
-						s = s[:2000] + "..."
-					}
-					appendText(s)
 				}
 			}
 		}
