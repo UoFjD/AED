@@ -452,7 +452,7 @@ ACP 初始化及会话建立共用 30 秒。CLI 等待实例就绪的期限为 3
 - **首轮内核协议引导（`<aed-kernel-orientation>`）**：因各 CLI 的 `systemPrompt` 扩展字段不统一，Runtime 在每个 Agent 的 **`Turn #1`** 首部一次性注入 `<aed-kernel-orientation>`（附上 `aed.toml` 中的 `instructions`、当前身份与权限列表，并明确铁律：*禁止在 bash 中跑 `sleep` 轮询，等待外部或他人结果必须调 `aed_await` 并结束当前 Turn；结单 `resolve` 前必须 `git commit`*）。
 - **MCP 注入协商**：
   1. **支持 `mcpCapabilities.acp == true`**（如 `codex-acp`、`claude-agent-acp`）：在 `session/new` 中直接注入 `{"type": "acp", "name": "aed", "serverId": "aed:<agent_id>"}`。
-  2. **未声明 `MCP-over-ACP`**（如当前版本的 `agy`、`opencode`）：在 `session/new` 的 `mcpServers` 中注入 `aed`（远程节点用 `remote_aed_bin`）的 `mcp-stdio --sock <sock> --agent <agent_id> --token <ephemeral_token>`。
+  2. **未声明 `MCP-over-ACP`**（如当前版本的 `agy`、`opencode`）：在 `session/new` 的 `mcpServers` 中注入 `aed`（远程节点用 `remote_aed_bin`）的 `mcp-stdio --sock <sock> --agent <agent_id>`，通过该进程的 `AED_MCP_TOKEN` 环境变量注入临时令牌。
 - **子进程崩溃恢复（`Fault --> Idle`）**：子进程意外退出时采用指数退避重试（`1s, 3s, 9s`，最多连续 3 次）；优先尝试 `session/load`（或 `session/resume`）原 `acp_session_id`；若底层 CLI 返回会话不存在或不支持恢复，则自动降级调用 `session/new` 重建新会话，并在下一轮 `<aed-kernel-frame>` 中标记 `<recovery-notice previous_turn="N"/>` 提示其通过 `aed_inspect("aed://transcript/<self>")` 找回崩溃前上下文；连续 3 次启动即崩则锁定在 `Fault` 并抛 `irq/critical/agent_fault`。
 
 ### 7.2 面向 Alma / Zed 的 `aed acp` 薄前端行为
@@ -479,7 +479,7 @@ aed flatline                         # 紧急熔断：取消所有正在运行�
 aed resume                           # 解除 flatline 冻结状态并触发一次全局 Reconcile()
 ```
 
-`aed sub` 默认从建立订阅时的最新序号开始。显式 `--since-seq N` 按升序补读 `seq > N` 的匹配记录，0 从头读取。断开时以最后一个成功读取的序号续读。Hub 的有界通知只用于触发查询，历史以 SQLite 为准。该选项不改变 Agent 的 Watch、Inbox ACK 或 Await。
+`aed sub` 默认从建立订阅时的最新序号开始。显式 `--since-seq N` 按升序补读 `seq > N` 的匹配记录，0 从头读取。断开时以最后一个成功读取的序号续读。Hub 的有界通知只用于触发查询，历史以 SQLite 为准。该选项不改变 Agent 的 Watch、Inbox ACK 或 Await。根级通配符 `#` 和 `+` 不匹配以 `$` 开头的主题。需要这些主题时使用显式过滤器，例如 `$SYS/#`。
 
 `aed status --verbose` 展示订阅边界、游标、Mask、Wait、预算、近期触发和适配器故障阶段。模型选择获接受只证明请求被接受。缺少实际模型元数据时显示 unknown。参见[离线运维](docs/operations.md)和[轨迹分析](docs/trajectory.sql)。
 

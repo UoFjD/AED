@@ -94,7 +94,7 @@ Usage:
   aed resume [-c config.toml]
   aed interrupted [-c config.toml] [list]
   aed interrupted [-c config.toml] ack <turn_id>
-  aed mcp-stdio --sock <sock> --agent <id> --token <token>`)
+  aed mcp-stdio --sock <sock> --agent <id>  (set AED_MCP_TOKEN)`)
 }
 
 func resolveConfigAndPaths(explicit string) (string, *config.Config, config.Paths, error) {
