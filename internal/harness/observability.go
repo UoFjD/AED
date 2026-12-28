@@ -3,7 +3,6 @@ package harness
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -91,7 +90,6 @@ type turnRecorder struct {
 	host         string
 	worktreePath string
 
-	diagWriter        io.Writer
 	onTranscriptError func(error)
 	transcriptWarned  bool
 	mu                sync.Mutex
@@ -132,7 +130,7 @@ func (r *turnRecorder) appendTranscriptLocked(ctx context.Context, item store.Tr
 			r.onTranscriptError(err)
 			return
 		}
-		reconcile.ReportTranscriptFailure(r.diagWriter, r.agentID, r.turnID, err)
+		reconcile.ReportTranscriptFailure(r.agentID, r.turnID, err)
 	}
 }
 

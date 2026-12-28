@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"sort"
 	"strings"
@@ -18,13 +17,10 @@ import (
 
 // ReportTranscriptFailure writes a content-free operator diagnostic to stderr
 // (captured in daemon.log by the daemon launcher).
-func ReportTranscriptFailure(w io.Writer, agentID string, turnID int64, err error) {
-	if w == nil {
-		w = os.Stderr
-	}
+func ReportTranscriptFailure(agentID string, turnID int64, err error) {
 	msg := strings.ReplaceAll(err.Error(), "\r", " ")
 	msg = strings.ReplaceAll(msg, "\n", " ")
-	_, _ = fmt.Fprintf(w, "aed: transcript persistence failed: agent=%s turn=%d error=%s\n", agentID, turnID, msg)
+	_, _ = fmt.Fprintf(os.Stderr, "aed: transcript persistence failed: agent=%s turn=%d error=%s\n", agentID, turnID, msg)
 }
 
 type TurnInput struct {
@@ -1043,7 +1039,7 @@ func (r *Reconciler) runCommittedTurn(
 			return
 		}
 		transcriptOnce.Do(func() {
-			ReportTranscriptFailure(nil, ag.ID, turn.ID, err)
+			ReportTranscriptFailure(ag.ID, turn.ID, err)
 		})
 	}
 	if _, err := r.store.AppendTranscript(ctx, store.TranscriptItem{
