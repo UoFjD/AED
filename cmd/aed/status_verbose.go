@@ -136,7 +136,7 @@ func writeStatusVerbose(w io.Writer, st *daemon.StatusResult) {
 				line := fmt.Sprintf("  liveness: turn_id=%d turn_elapsed_ms=%d", lt.ID, turnElapsed)
 				if a.ActiveTurnID == lt.ID && a.PromptStartedAt > 0 {
 					promptElapsed := max(int64(0), now-a.PromptStartedAt)
-					line += fmt.Sprintf(" prompt_started_at=%d prompt_elapsed_ms=%d", a.PromptStartedAt, promptElapsed)
+					line += fmt.Sprintf(" prompt_elapsed_ms=%d", promptElapsed)
 					if a.LastUpdateAt > 0 {
 						line += fmt.Sprintf(" last_update_age_ms=%d", max(int64(0), now-a.LastUpdateAt))
 					} else {

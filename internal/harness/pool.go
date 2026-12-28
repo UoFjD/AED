@@ -24,6 +24,7 @@ import (
 const InitTimeout = 30 * time.Second
 
 type agentProc struct {
+	diag         *adapterDiagnostics
 	agentID      string
 	client       *acpClient
 	caps         acpCapabilities
@@ -443,6 +444,7 @@ func (p *Pool) bootProcess(
 	}
 
 	proc := &agentProc{
+		diag:         diag,
 		agentID:      agentID,
 		client:       cl,
 		caps:         caps,
@@ -578,18 +580,9 @@ func (p *Pool) RunTurn(ctx context.Context, in reconcile.TurnInput) (*reconcile.
 	rec := newTurnRecorder(p.store, in.TurnID, in.AgentID, agHost, proc.worktreePath)
 	rec.onTranscriptError = in.OnTranscriptError
 
-	p.mu.RLock()
-	diag := p.diagnostics[in.AgentID]
-	p.mu.RUnlock()
-	if diag != nil {
-		diag.beginPrompt(in.TurnID, time.Now().UnixMilli())
-		defer diag.endPrompt(in.TurnID)
-	}
-
+	proc.diag.beginPrompt(in.TurnID, time.Now().UnixMilli())
 	proc.client.setUpdateHandler(func(raw json.RawMessage) {
-		if diag != nil {
-			diag.noteUpdate(in.TurnID, time.Now().UnixMilli())
-		}
+		proc.diag.noteUpdate(in.TurnID, time.Now().UnixMilli())
 		if in.OnUpdate != nil {
 			var decoded any
 			if err := json.Unmarshal(raw, &decoded); err == nil {
@@ -598,7 +591,6 @@ func (p *Pool) RunTurn(ctx context.Context, in reconcile.TurnInput) (*reconcile.
 		}
 		rec.HandleUpdate(raw)
 	})
-	defer proc.client.setUpdateHandler(nil)
 
 	res, err := proc.client.call(ctx, "session/prompt", map[string]any{
 		"sessionId": proc.sessionID,
@@ -606,6 +598,9 @@ func (p *Pool) RunTurn(ctx context.Context, in reconcile.TurnInput) (*reconcile.
 			{"type": "text", "text": in.Prompt},
 		},
 	})
+	// Flush and Git sampling can take time after the ACP call has ended.
+	proc.client.setUpdateHandler(nil)
+	proc.diag.endPrompt(in.TurnID)
 	rec.Flush()
 	if err != nil {
 		return nil, err

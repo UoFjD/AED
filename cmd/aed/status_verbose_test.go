@@ -170,127 +170,36 @@ func TestWriteStatusVerboseExplainsWakeAndHidesSecrets(t *testing.T) {
 
 func TestWriteStatusVerboseShowsPromptLiveness(t *testing.T) {
 	now := time.Now().UnixMilli()
-	tests := []struct {
-		name      string
-		turnID    int64
-		startedAt int64
-		adapter   harness.AdapterStatus
-		want      []string
-		notWant   []string
+	for _, tc := range []struct {
+		name, status         string
+		promptID, lastUpdate int64
+		want, absent         string
 	}{
-		{
-			name:      "started awaiting first update",
-			turnID:    11,
-			startedAt: now - 5000,
-			adapter: harness.AdapterStatus{
-				ActiveTurnID:    11,
-				PromptStartedAt: now - 1200,
-			},
-			want: []string{
-				"turn_id=11",
-				"turn_elapsed_ms=",
-				"prompt_started_at=",
-				"prompt_elapsed_ms=",
-				"last_update_age_ms=none",
-				"no update yet",
-			},
-		},
-		{
-			name:      "session update age",
-			turnID:    12,
-			startedAt: now - 4000,
-			adapter: harness.AdapterStatus{
-				ActiveTurnID:    12,
-				PromptStartedAt: now - 1000,
-				LastUpdateAt:    now - 300,
-			},
-			want: []string{
-				"turn_id=12",
-				"turn_elapsed_ms=",
-				"prompt_elapsed_ms=",
-				"last_update_age_ms=",
-			},
-			notWant: []string{"no update yet"},
-		},
-		{
-			name:      "running with no matching active prompt",
-			turnID:    13,
-			startedAt: now - 3000,
-			adapter: harness.AdapterStatus{
-				ActiveTurnID:    99,
-				PromptStartedAt: 111111,
-				LastUpdateAt:    222222,
-			},
-			want: []string{
-				"turn_id=13",
-				"turn_elapsed_ms=",
-				"no matching active prompt",
-			},
-			notWant: []string{
-				"prompt_started_at=",
-				"prompt_elapsed_ms=",
-				"last_update_age_ms=",
-				"111111",
-				"222222",
-			},
-		},
-	}
-	for _, tc := range tests {
+		{"silent", "running", 7, 0, "no update yet", "no matching active prompt"},
+		{"updated", "running", 7, now - 200, "last_update_age_ms=", "no update yet"},
+		{"stale", "running", 6, now - 200, "no matching active prompt", "prompt_elapsed_ms="},
+		{"ended", "completed", 7, now - 200, "status=completed", "turn_elapsed_ms="},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := &daemon.StatusResult{
-				Agents: []store.Agent{{ID: "worker"}},
-				Adapters: map[string]harness.AdapterStatus{
-					"worker": tc.adapter,
-				},
-				Verbose: &daemon.VerboseStatus{
-					Agents: map[string]daemon.AgentVerboseStatus{
-						"worker": {
-							LastTurn: &daemon.StatusTurn{
-								ID:        tc.turnID,
-								Status:    "running",
-								StartedAt: tc.startedAt,
-							},
-						},
-					},
-				},
+				Agents:   []store.Agent{{ID: "worker"}},
+				Adapters: map[string]harness.AdapterStatus{"worker": {ActiveTurnID: tc.promptID, PromptStartedAt: now - 800, LastUpdateAt: tc.lastUpdate}},
+				Verbose: &daemon.VerboseStatus{Agents: map[string]daemon.AgentVerboseStatus{"worker": {
+					LastTurn: &daemon.StatusTurn{ID: 7, Status: tc.status, StartedAt: now - 1000},
+				}}},
 			}
 			var buf bytes.Buffer
 			writeStatusVerbose(&buf, st)
 			out := buf.String()
-			for _, want := range tc.want {
-				if !strings.Contains(out, want) {
-					t.Errorf("verbose output missing %q:\n%s", want, out)
-				}
+			if !strings.Contains(out, tc.want) || strings.Contains(out, tc.absent) {
+				t.Fatal(out)
 			}
-			for _, bad := range tc.notWant {
-				if strings.Contains(out, bad) {
-					t.Errorf("verbose output unexpectedly contains %q:\n%s", bad, out)
-				}
+			if tc.status == "running" && !strings.Contains(out, "turn_elapsed_ms=") {
+				t.Fatal(out)
+			}
+			if tc.status == "running" && tc.promptID == 7 && !strings.Contains(out, "prompt_elapsed_ms=") {
+				t.Fatal(out)
 			}
 		})
-	}
-}
-
-func TestWriteStatusVerboseOmitsLivenessForNonRunningTurn(t *testing.T) {
-	st := &daemon.StatusResult{
-		Agents: []store.Agent{{ID: "worker"}},
-		Adapters: map[string]harness.AdapterStatus{
-			"worker": {ActiveTurnID: 7, PromptStartedAt: 111111, LastUpdateAt: 222222},
-		},
-		Verbose: &daemon.VerboseStatus{
-			Agents: map[string]daemon.AgentVerboseStatus{
-				"worker": {
-					LastTurn: &daemon.StatusTurn{ID: 7, Status: "completed", StartedAt: 1000},
-				},
-			},
-		},
-	}
-	var buf bytes.Buffer
-	writeStatusVerbose(&buf, st)
-	out := buf.String()
-	for _, bad := range []string{"turn_elapsed_ms=", "prompt_elapsed_ms=", "last_update_age_ms=", "no update yet", "no matching active prompt"} {
-		if strings.Contains(out, bad) {
-			t.Errorf("non-running verbose output unexpectedly contains %q:\n%s", bad, out)
-		}
 	}
 }

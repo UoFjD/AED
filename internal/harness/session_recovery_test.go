@@ -84,6 +84,15 @@ func TestSessionRecoveryHelperProcess(t *testing.T) {
 			} else {
 				apiErr(req.ID, -32601, "not supported")
 			}
+		case "session/prompt":
+			for _, kind := range []string{"agent_thought_chunk", "agent_message_chunk"} {
+				send(map[string]any{"jsonrpc": "2.0", "method": "session/update",
+					"params": map[string]any{"sessionId": "sess_new_1", "update": map[string]any{
+						"sessionUpdate": kind, "content": map[string]string{"type": "text", "text": "hello"},
+					}},
+				})
+			}
+			send(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]string{"stopReason": "end_turn"}})
 		case "session/new":
 			if scenario == "empty_new" {
 				send(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"sessionId": ""}})
