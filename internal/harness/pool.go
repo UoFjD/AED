@@ -284,6 +284,7 @@ func (p *Pool) bootProcess(
 	defer cancel()
 	caps, err := cl.initialize(initCtx)
 	if err != nil {
+		diag.setFailureStage("initialize")
 		cl.close()
 		return false, fmt.Errorf("acp initialize %s: %w", agentID, err)
 	}
@@ -337,38 +338,51 @@ func (p *Pool) bootProcess(
 		}
 	}
 
-	// Attempt session/load or session/resume when recovering
+	failBoot := func(stage string, err error) (bool, error) {
+		diag.setFailureStage(stage)
+		cl.close()
+		return false, err
+	}
+	parseResumedID := func(res json.RawMessage) string {
+		var s struct {
+			SessionID string `json:"sessionId"`
+		}
+		_ = json.Unmarshal(res, &s)
+		if s.SessionID != "" {
+			return s.SessionID
+		}
+		return resumeSessionID
+	}
+
+	// Attempt session/load then session/resume when recovering. Only unsupported
+	// methods or definitive session absence may fall back to session/new.
 	if sessID == "" && resumeSessionID != "" {
-		if res, err := cl.call(initCtx, "session/load", map[string]any{
+		res, err := cl.call(initCtx, "session/load", map[string]any{
 			"sessionId":  resumeSessionID,
 			"cwd":        wtPath,
 			"mcpServers": mcpServers,
-		}); err == nil {
-			var s struct {
-				SessionID string `json:"sessionId"`
+		})
+		switch {
+		case err == nil:
+			sessID = parseResumedID(res)
+		case isUnsupportedRPCMethod(err):
+			res, err = cl.call(initCtx, "session/resume", map[string]any{
+				"sessionId":  resumeSessionID,
+				"cwd":        wtPath,
+				"mcpServers": mcpServers,
+			})
+			switch {
+			case err == nil:
+				sessID = parseResumedID(res)
+			case isUnsupportedRPCMethod(err) || isSessionAbsent(err):
+				rebuilt = true
+			default:
+				return failBoot("session/resume", fmt.Errorf("acp session/resume %s: %w", agentID, err))
 			}
-			_ = json.Unmarshal(res, &s)
-			if s.SessionID != "" {
-				sessID = s.SessionID
-			} else {
-				sessID = resumeSessionID
-			}
-		} else if res, err := cl.call(initCtx, "session/resume", map[string]any{
-			"sessionId":  resumeSessionID,
-			"cwd":        wtPath,
-			"mcpServers": mcpServers,
-		}); err == nil {
-			var s struct {
-				SessionID string `json:"sessionId"`
-			}
-			_ = json.Unmarshal(res, &s)
-			if s.SessionID != "" {
-				sessID = s.SessionID
-			} else {
-				sessID = resumeSessionID
-			}
-		} else {
+		case isSessionAbsent(err):
 			rebuilt = true
+		default:
+			return failBoot("session/load", fmt.Errorf("acp session/load %s: %w", agentID, err))
 		}
 	}
 
@@ -378,13 +392,14 @@ func (p *Pool) bootProcess(
 			"mcpServers": mcpServers,
 		})
 		if err != nil {
-			cl.close()
-			return false, fmt.Errorf("acp session/new %s: %w", agentID, err)
+			return failBoot("session/new", fmt.Errorf("acp session/new %s: %w", agentID, err))
 		}
 		var s struct {
 			SessionID string `json:"sessionId"`
 		}
-		_ = json.Unmarshal(res, &s)
+		if err := json.Unmarshal(res, &s); err != nil || strings.TrimSpace(s.SessionID) == "" {
+			return failBoot("session/new", fmt.Errorf("acp session/new %s: empty session id", agentID))
+		}
 		sessID = s.SessionID
 		if hadPriorTurns {
 			rebuilt = true
@@ -409,6 +424,21 @@ func (p *Pool) bootProcess(
 			diag.mu.Unlock()
 		}
 	}
+	p.mu.RLock()
+	if p.stopped {
+		p.mu.RUnlock()
+		cl.close()
+		return false, fmt.Errorf("pool stopped")
+	}
+	p.mu.RUnlock()
+
+	if err := p.store.UpdateAgentSession(ctx, agentID, sessID); err != nil {
+		return failBoot("persist_session", fmt.Errorf("acp persist session %s: %w", agentID, err))
+	}
+	if err := p.store.UpdateAgentState(ctx, agentID, "idle"); err != nil {
+		return failBoot("persist_state", fmt.Errorf("acp persist state %s: %w", agentID, err))
+	}
+
 	proc := &agentProc{
 		agentID:      agentID,
 		client:       cl,
@@ -434,8 +464,6 @@ func (p *Pool) bootProcess(
 	p.watchWG.Add(1)
 	p.mu.Unlock()
 
-	_ = p.store.UpdateAgentSession(ctx, agentID, sessID)
-	_ = p.store.UpdateAgentState(ctx, agentID, "idle")
 	statePayload, _ := json.Marshal(map[string]any{"agent": agentID, "state": "idle", "session_id": sessID})
 	_ = p.hub.PublishStateRetained(agentID, statePayload)
 

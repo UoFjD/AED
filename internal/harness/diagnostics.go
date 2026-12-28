@@ -10,16 +10,24 @@ import (
 type AdapterStatus struct {
 	RequestedModel string `json:"requested_model,omitempty"`
 	Selection      string `json:"selection,omitempty"`
+	FailureStage   string `json:"failure_stage,omitempty"`
 	Stderr         string `json:"stderr,omitempty"`
 }
 
 const stderrLimit = 64 << 10
 
 type adapterDiagnostics struct {
-	mu        sync.Mutex
-	tail      []byte
-	model     string
-	selection string
+	mu           sync.Mutex
+	tail         []byte
+	model        string
+	selection    string
+	failureStage string
+}
+
+func (d *adapterDiagnostics) setFailureStage(stage string) {
+	d.mu.Lock()
+	d.failureStage = stage
+	d.mu.Unlock()
 }
 
 func (d *adapterDiagnostics) Write(b []byte) (int, error) {
@@ -42,7 +50,7 @@ var sensitiveLine = regexp.MustCompile(`(?i)token|password|passwd|secret|authori
 
 func (d *adapterDiagnostics) snapshot() AdapterStatus {
 	d.mu.Lock()
-	s := AdapterStatus{RequestedModel: d.model, Selection: d.selection}
+	s := AdapterStatus{RequestedModel: d.model, Selection: d.selection, FailureStage: d.failureStage}
 	tail := string(d.tail)
 	d.mu.Unlock()
 	if len(tail) == stderrLimit {
