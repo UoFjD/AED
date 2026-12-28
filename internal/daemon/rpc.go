@@ -96,6 +96,14 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 		return err
 	}
 
+	// Subscriptions and ACP prompts own a one-way connection after their
+	// first request. Stop waiting when the peer closes its write side.
+	streamContext := func() (context.Context, context.CancelFunc) {
+		streamCtx, cancel := context.WithCancel(ctx)
+		go func() { sc.Scan(); cancel() }()
+		return streamCtx, cancel
+	}
+
 	for sc.Scan() {
 		var req rpcReq
 		if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
@@ -161,10 +169,8 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 			if p.Filter == "" {
 				p.Filter = "#"
 			}
-			subCtx, cancel := context.WithCancel(ctx)
+			subCtx, cancel := streamContext()
 			defer cancel()
-			// This connection is now one-way. Detect an idle reader disconnect.
-			go func() { sc.Scan(); cancel() }()
 			d.serveSub(subCtx, p.Filter, p.SinceSeq, writeLine)
 			return
 
@@ -315,11 +321,8 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
 				continue
 			}
-			promptCtx, cancel := context.WithCancel(ctx)
+			promptCtx, cancel := streamContext()
 			defer cancel()
-			// This connection is now the dedicated prompt stream. Detect peer EOF
-			// so disconnect cancels only this queued RPC, never the active turn.
-			go func() { sc.Scan(); cancel() }()
 			out, err := d.rec.QueueHumanPrompt(promptCtx, p.Text, func(upd any) {
 				_ = writeLine(map[string]any{"type": "update", "data": upd})
 			})
