@@ -108,9 +108,6 @@ func (c *Client) Reload(ctx context.Context, configPath string) (*ReloadResult, 
 	if err := c.call("up.reload", map[string]string{"config_path": configPath}, &res); err != nil {
 		return nil, err
 	}
-	if res.Changes == nil {
-		res.Changes = []ReloadChange{}
-	}
 	return &res, nil
 }
 

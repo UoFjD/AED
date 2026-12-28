@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -192,10 +191,8 @@ func cmdUp(args []string) error {
 	if err != nil {
 		return err
 	}
-	changes := append([]daemon.ReloadChange(nil), res.Changes...)
-	sort.Slice(changes, func(i, j int) bool { return changes[i].AgentID < changes[j].AgentID })
 	fmt.Printf("aed instance %q already running (run=%s, mqtt=%s)\n", cfg.Instance.Name, paths.RunSock, paths.MQTTSock)
-	for _, ch := range changes {
+	for _, ch := range res.Changes {
 		fmt.Printf("agent %s max_turns: %d -> %d\n", ch.AgentID, ch.OldMaxTurns, ch.NewMaxTurns)
 	}
 	return nil

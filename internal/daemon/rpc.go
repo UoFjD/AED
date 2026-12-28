@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"reflect"
 	"sort"
 	"sync"
@@ -95,71 +94,48 @@ type ReloadResult struct {
 	Changes []ReloadChange `json:"changes"`
 }
 
-func configEqualExceptStaticTurns(a, b *config.Config) bool {
-	ac := *a
-	bc := *b
-	ac.Agents = make(map[string]config.AgentConfig, len(a.Agents))
-	for id, ag := range a.Agents {
-		ag.MaxTurns = 0
-		ac.Agents[id] = ag
-	}
-	bc.Agents = make(map[string]config.AgentConfig, len(b.Agents))
-	for id, ag := range b.Agents {
-		ag.MaxTurns = 0
-		bc.Agents[id] = ag
-	}
-	return reflect.DeepEqual(ac, bc)
-}
-
+// Reload only explicit up requests. Other components retain their immutable
+// startup config; dispatch reads the effective limits from the store.
 func (d *Daemon) rpcReload(ctx context.Context, requestedPath string) (*ReloadResult, error) {
 	d.reloadMu.Lock()
 	defer d.reloadMu.Unlock()
-
-	if requestedPath == "" || filepath.Clean(requestedPath) != filepath.Clean(d.cfgPath) {
-		return nil, fmt.Errorf("up.reload config path %q does not match daemon config %q", requestedPath, d.cfgPath)
+	if requestedPath != d.cfg.ConfigPath {
+		return nil, fmt.Errorf("up requires the running instance's original config %q", d.cfg.ConfigPath)
 	}
-	loaded, err := config.Load(d.cfgPath)
+	next, err := config.Load(d.cfg.ConfigPath)
 	if err != nil {
-		return nil, fmt.Errorf("reload config: %w", err)
+		return nil, err
 	}
-	if !configEqualExceptStaticTurns(d.cfg, loaded) {
+
+	var result ReloadResult
+	deltas := make(map[string]int)
+	limits := make(map[string]int, len(next.Agents))
+	for id, ag := range next.Agents {
+		old := d.cfg.Agents[id].MaxTurns
+		if d.appliedStaticTurns != nil {
+			old = d.appliedStaticTurns[id]
+		}
+		limits[id] = ag.MaxTurns
+		if ag.MaxTurns != old {
+			deltas[id] = ag.MaxTurns - old
+			result.Changes = append(result.Changes, ReloadChange{AgentID: id, OldMaxTurns: old, NewMaxTurns: ag.MaxTurns})
+		}
+		// Normalize the private copy for an all-or-nothing comparison.
+		ag.MaxTurns = d.cfg.Agents[id].MaxTurns
+		next.Agents[id] = ag
+	}
+	if !reflect.DeepEqual(next, d.cfg) {
 		return nil, fmt.Errorf("configuration changed outside static max_turns; restart required")
 	}
-
-	applied := d.appliedStaticTurns
-	if applied == nil {
-		applied = make(map[string]int, len(d.cfg.Agents))
-		for id, ac := range d.cfg.Agents {
-			applied[id] = ac.MaxTurns
+	if len(deltas) > 0 {
+		if err := d.store.AdjustStaticTurnLimits(ctx, deltas); err != nil {
+			return nil, err
 		}
-		d.appliedStaticTurns = applied
+		d.appliedStaticTurns = limits
+		d.rec.TriggerReconcile()
+		sort.Slice(result.Changes, func(i, j int) bool { return result.Changes[i].AgentID < result.Changes[j].AgentID })
 	}
-
-	changes := make([]ReloadChange, 0)
-	deltas := make(map[string]int)
-	for id, ac := range loaded.Agents {
-		old, ok := applied[id]
-		if !ok {
-			return nil, fmt.Errorf("agent membership changed; restart required")
-		}
-		if ac.MaxTurns == old {
-			continue
-		}
-		deltas[id] = ac.MaxTurns - old
-		changes = append(changes, ReloadChange{AgentID: id, OldMaxTurns: old, NewMaxTurns: ac.MaxTurns})
-	}
-	sort.Slice(changes, func(i, j int) bool { return changes[i].AgentID < changes[j].AgentID })
-	if len(deltas) == 0 {
-		return &ReloadResult{Changes: changes}, nil
-	}
-	if err := d.store.AdjustStaticTurnLimits(ctx, deltas); err != nil {
-		return nil, fmt.Errorf("adjust static turn limits: %w", err)
-	}
-	for id, delta := range deltas {
-		applied[id] += delta
-	}
-	d.rec.TriggerReconcile()
-	return &ReloadResult{Changes: changes}, nil
+	return &result, nil
 }
 
 func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
