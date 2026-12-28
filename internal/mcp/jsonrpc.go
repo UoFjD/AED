@@ -40,6 +40,19 @@ func (s *Server) HandleACPMCPMethod(ctx context.Context, agentID, method string,
 	return ACPMCPCarrier{Result: res}
 }
 
+// supportedVersions is the single authority for MCP versions advertised by
+// server/discover and negotiated by initialize.
+var supportedVersions = []string{"2026-07-28", "2024-11-05"}
+
+func selectProtocolVersion(requested string) string {
+	for _, v := range supportedVersions {
+		if v == requested {
+			return v
+		}
+	}
+	return supportedVersions[0]
+}
+
 func isMCP2026(params json.RawMessage) bool {
 	if len(params) == 0 {
 		return false
@@ -61,7 +74,7 @@ func (s *Server) dispatchMethod(ctx context.Context, agentID, method string, par
 		// MCP 2026-07-28 stateless discovery used by MCP-over-ACP adapters (e.g. claude-agent-acp)
 		return map[string]any{
 			"resultType":        "complete",
-			"supportedVersions": []string{"2026-07-28", "2024-11-05"},
+			"supportedVersions": supportedVersions,
 			"capabilities": map[string]any{
 				"tools": map[string]any{"listChanged": false},
 			},
@@ -74,13 +87,14 @@ func (s *Server) dispatchMethod(ctx context.Context, agentID, method string, par
 		}, nil
 
 	case "initialize":
-		protoVer := "2024-11-05"
 		var initParams struct {
 			ProtocolVersion string `json:"protocolVersion"`
 		}
-		if len(params) > 0 && json.Unmarshal(params, &initParams) == nil && initParams.ProtocolVersion != "" {
-			protoVer = initParams.ProtocolVersion
+		requested := ""
+		if len(params) > 0 && json.Unmarshal(params, &initParams) == nil {
+			requested = initParams.ProtocolVersion
 		}
+		protoVer := selectProtocolVersion(requested)
 		return map[string]any{
 			"protocolVersion": protoVer,
 			"capabilities": map[string]any{

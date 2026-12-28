@@ -193,12 +193,37 @@ func (s *Server) Serve(ctx context.Context) error {
 					Text string `json:"text"`
 				} `json:"prompt"`
 			}
-			_ = json.Unmarshal(msg.Params, &p)
+			if err := json.Unmarshal(msg.Params, &p); err != nil {
+				_ = s.send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"error":   &rpcErr{Code: -32602, Message: "invalid params: " + err.Error()},
+				})
+				continue
+			}
 			var parts []string
+			invalidErr := ""
+			if len(p.Prompt) == 0 {
+				invalidErr = "invalid params: prompt must contain at least one text block"
+			}
 			for _, blk := range p.Prompt {
-				if blk.Text != "" {
-					parts = append(parts, blk.Text)
+				if blk.Type != "text" {
+					invalidErr = fmt.Sprintf("invalid params: unsupported prompt block type %q", blk.Type)
+					break
 				}
+				if strings.TrimSpace(blk.Text) == "" {
+					invalidErr = "invalid params: empty text prompt block"
+					break
+				}
+				parts = append(parts, blk.Text)
+			}
+			if invalidErr != "" {
+				_ = s.send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"error":   &rpcErr{Code: -32602, Message: invalidErr},
+				})
+				continue
 			}
 			promptText := strings.Join(parts, "\n")
 			s.promptWG.Add(1)
