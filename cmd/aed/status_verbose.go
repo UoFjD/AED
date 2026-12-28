@@ -105,7 +105,7 @@ func writeStatusVerbose(w io.Writer, st *daemon.StatusResult) {
 			}
 		}
 
-		fmt.Fprintf(w, "  budget: turns_used=%d max_turns=%d remaining_turns=%d context_tokens_est=%d\n",
+		fmt.Fprintf(w, "  budget: turns_used=%d max_turns=%d remaining_turns=%d context_tokens_est=%d (last completed turn input+output, not live window usage)\n",
 			ag.TurnsUsed, ag.MaxTurns, av.RemainingTurns, ag.ContextTokensEst)
 		if av.LastTurn == nil {
 			fmt.Fprintln(w, "  usage: unreported (no turns)")

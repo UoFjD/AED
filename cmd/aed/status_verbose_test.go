@@ -155,6 +155,7 @@ func TestWriteStatusVerboseExplainsWakeAndHidesSecrets(t *testing.T) {
 		"armed_ttl=8",
 		"deadline_ms=4102444800000",
 		"remaining_turns=3",
+		"context_tokens_est=44 (last completed turn input+output, not live window usage)",
 		"usage: unreported",
 		"requested=\"req-model\"",
 		"selection=unconfirmed",

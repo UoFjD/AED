@@ -108,6 +108,8 @@ cp -n "$AED_HOME/examples/aed.dogfood.toml" "$CFG"
 
 ## 观测顺序
 
+`status --verbose` 的 `context_tokens_est` 是最近一次结算的 Turn 所报告的输入与输出 Token 之和。缓存读取另列，不额外相加。运行中可能仍显示上一轮的数值。它不能表示实时上下文占用、剩余窗口或费用。缺少用量报告时，零值也不能证明窗口为空。安排长任务时按文件范围分批，优先使用客户端明确提供的上下文用量和上限。
+
 ```bash
 "$AED" status --verbose "$CFG"
 python3 "$AED_HOME/scripts/observe.py" "$WS"
