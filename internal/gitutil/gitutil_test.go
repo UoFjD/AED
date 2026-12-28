@@ -5,11 +5,32 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aed-runtime/aed/internal/gitutil"
 )
+
+func testSSHOptionValues(args []string) map[string][]string {
+	values := make(map[string][]string)
+	for i := 0; i < len(args); i++ {
+		var opt string
+		if args[i] == "-o" && i+1 < len(args) {
+			i++
+			opt = args[i]
+		} else if strings.HasPrefix(args[i], "-o") && len(args[i]) > 2 {
+			opt = args[i][2:]
+		} else {
+			continue
+		}
+		key, val, _ := strings.Cut(opt, "=")
+		key = strings.ToLower(strings.TrimSpace(key))
+		values[key] = append(values[key], val)
+	}
+	return values
+}
 
 func initTempGitRepo(t *testing.T) string {
 	t.Helper()
@@ -130,6 +151,84 @@ func TestRemoteSSHGitRunnerBuildsSSHInvocation(t *testing.T) {
 	}
 	if len(dirty) != 1 || dirty[0] != "rtl/new.sv" {
 		t.Fatalf("dirty = %v, want [rtl/new.sv]", dirty)
+	}
+}
+
+func TestRemoteSSHGitBoundedNonInteractiveInvocation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ctx  func() (context.Context, context.CancelFunc)
+	}{
+		{name: "no caller deadline", ctx: func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) }},
+		{name: "longer caller deadline", ctx: func() (context.Context, context.CancelFunc) { return context.WithTimeout(context.Background(), time.Hour) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := tc.ctx()
+			defer cancel()
+			var gotArgs []string
+			var gotDeadline time.Time
+			runner := gitutil.FuncRunner(func(ctx context.Context, dir, name string, args ...string) (string, error) {
+				gotArgs = append([]string(nil), args...)
+				gotDeadline, _ = ctx.Deadline()
+				return "?? rtl/new.sv\n", nil
+			})
+			_, err := gitutil.CheckCleanWithRunner(ctx, runner, "ssh://user@fpga-vm", "/work/ffff cpu",
+				[]string{"-o", "BatchMode=yes", "-p", "2222"})
+			if err != nil {
+				t.Fatalf("CheckCleanWithRunner failed: %v", err)
+			}
+			if gotDeadline.IsZero() {
+				t.Fatal("expected a bounded default context deadline for remote git sampling")
+			}
+			if until := time.Until(gotDeadline); until <= 0 || until > 30*time.Second {
+				t.Fatalf("default remote git deadline is %v away, want (0, 30s]", until)
+			}
+			opts := testSSHOptionValues(gotArgs)
+			if got := opts["batchmode"]; len(got) != 1 || got[0] != "yes" {
+				t.Fatalf("BatchMode options = %v, want single [yes]; args=%v", got, gotArgs)
+			}
+			if got := opts["connecttimeout"]; len(got) != 1 {
+				t.Fatalf("ConnectTimeout options = %v, want exactly one; args=%v", got, gotArgs)
+			} else if secs, err := strconv.Atoi(got[0]); err != nil || secs <= 0 {
+				t.Fatalf("ConnectTimeout = %q, want positive seconds", got[0])
+			}
+			for _, arg := range gotArgs {
+				lower := strings.ToLower(arg)
+				if strings.Contains(lower, "stricthostkeychecking") || strings.Contains(lower, "userknownhostsfile") {
+					t.Fatalf("remote git ssh disables host key verification: %v", gotArgs)
+				}
+			}
+		})
+	}
+}
+
+func TestRemoteSSHGitPreservesShorterCallerDeadline(t *testing.T) {
+	caller, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	callerDeadline, ok := caller.Deadline()
+	if !ok {
+		t.Fatal("caller context missing deadline")
+	}
+	var sawDeadline time.Time
+	runner := gitutil.FuncRunner(func(ctx context.Context, dir, name string, args ...string) (string, error) {
+		sawDeadline, _ = ctx.Deadline()
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(2 * time.Second):
+			return "", nil
+		}
+	})
+	start := time.Now()
+	_, err := gitutil.CheckCleanWithRunner(caller, runner, "ssh://user@fpga-vm", "/work", nil)
+	if err == nil {
+		t.Fatal("expected caller deadline cancellation error")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("remote git sampling took %v, want cancellation by short caller deadline", elapsed)
+	}
+	if !sawDeadline.Equal(callerDeadline) {
+		t.Fatalf("effective deadline = %v, want caller deadline %v", sawDeadline, callerDeadline)
 	}
 }
 func TestProtectUntrackedWorktree(t *testing.T) {

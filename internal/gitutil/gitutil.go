@@ -8,8 +8,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/aed-runtime/aed/internal/store"
+)
+
+const (
+	defaultSSHConnectTimeoutSeconds = "10"
+	defaultRemoteGitTimeout         = 15 * time.Second
 )
 
 type Runner interface {
@@ -41,11 +47,63 @@ func ShellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+func sshOptionKey(opt string) string {
+	opt = strings.TrimSpace(opt)
+	if i := strings.IndexAny(opt, "= \t"); i >= 0 {
+		opt = opt[:i]
+	}
+	return strings.ToLower(opt)
+}
+
+// SSHCommandOptions returns -o option arguments for noninteractive, bounded ssh
+// connections. BatchMode and ConnectTimeout defaults, plus extra options such
+// as ExitOnForwardFailure, are included only when not already specified in
+// callerArgs.
+func SSHCommandOptions(callerArgs []string, extra ...string) []string {
+	specified := make(map[string]bool)
+	for i := 0; i < len(callerArgs); i++ {
+		arg := callerArgs[i]
+		switch {
+		case arg == "-o" && i+1 < len(callerArgs):
+			i++
+			if key := sshOptionKey(callerArgs[i]); key != "" {
+				specified[key] = true
+			}
+		case strings.HasPrefix(arg, "-o") && len(arg) > 2:
+			if key := sshOptionKey(arg[2:]); key != "" {
+				specified[key] = true
+			}
+		}
+	}
+	defaults := make([]string, 0, 2+len(extra))
+	defaults = append(defaults, "BatchMode=yes", "ConnectTimeout="+defaultSSHConnectTimeoutSeconds)
+	defaults = append(defaults, extra...)
+	var out []string
+	for _, opt := range defaults {
+		key := sshOptionKey(opt)
+		if key == "" || specified[key] {
+			continue
+		}
+		specified[key] = true
+		out = append(out, "-o", opt)
+	}
+	return out
+}
+
+func withDefaultDeadline(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= timeout {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
 func runGit(ctx context.Context, runner Runner, host, worktreePath string, sshArgs []string, gitArgs ...string) (string, error) {
 	if host == "" || host == "local" {
 		args := append([]string{"-C", worktreePath}, gitArgs...)
 		return runner.Run(ctx, "", "git", args...)
 	}
+	ctx, cancel := withDefaultDeadline(ctx, defaultRemoteGitTimeout)
+	defer cancel()
 	target := strings.TrimPrefix(host, "ssh://")
 	var quoted []string
 	quoted = append(quoted, "git", "-C", ShellQuote(worktreePath))
@@ -57,7 +115,9 @@ func runGit(ctx context.Context, runner Runner, host, worktreePath string, sshAr
 		}
 	}
 	remoteCmd := strings.Join(quoted, " ")
-	args := make([]string, 0, len(sshArgs)+2)
+	opts := SSHCommandOptions(sshArgs)
+	args := make([]string, 0, len(opts)+len(sshArgs)+2)
+	args = append(args, opts...)
 	args = append(args, sshArgs...)
 	args = append(args, target, remoteCmd)
 	return runner.Run(ctx, "", "ssh", args...)

@@ -22,11 +22,8 @@ func BuildSSHCommand(ac config.AgentConfig, localRunSock string, preset config.P
 	remoteCmd := fmt.Sprintf("trap 'rm -f %s' EXIT INT TERM; cd %s && %s",
 		gitutil.ShellQuote(remoteSock), gitutil.ShellQuote(ac.RemoteWorkspace), strings.Join(parts, " "))
 
-	args := []string{
-		"-o", "ExitOnForwardFailure=yes",
-		"-o", "StreamLocalBindUnlink=yes",
-		"-R", remoteSock + ":" + localRunSock,
-	}
+	args := gitutil.SSHCommandOptions(ac.SSHArgs, "ExitOnForwardFailure=yes", "StreamLocalBindUnlink=yes")
+	args = append(args, "-R", remoteSock+":"+localRunSock)
 	args = append(args, ac.SSHArgs...)
 	args = append(args, target, remoteCmd)
 	return "ssh", args, remoteSock
