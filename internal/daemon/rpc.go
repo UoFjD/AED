@@ -7,8 +7,12 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
 	"sync"
 
+	"github.com/aed-runtime/aed/internal/config"
 	"github.com/aed-runtime/aed/internal/harness"
 	"github.com/aed-runtime/aed/internal/hub"
 	"github.com/aed-runtime/aed/internal/store"
@@ -81,6 +85,83 @@ type HistoryTurn struct {
 	PivotFrom string                 `json:"pivot_from,omitempty"`
 }
 
+type ReloadChange struct {
+	AgentID     string `json:"agent_id"`
+	OldMaxTurns int    `json:"old_max_turns"`
+	NewMaxTurns int    `json:"new_max_turns"`
+}
+
+type ReloadResult struct {
+	Changes []ReloadChange `json:"changes"`
+}
+
+func configEqualExceptStaticTurns(a, b *config.Config) bool {
+	ac := *a
+	bc := *b
+	ac.Agents = make(map[string]config.AgentConfig, len(a.Agents))
+	for id, ag := range a.Agents {
+		ag.MaxTurns = 0
+		ac.Agents[id] = ag
+	}
+	bc.Agents = make(map[string]config.AgentConfig, len(b.Agents))
+	for id, ag := range b.Agents {
+		ag.MaxTurns = 0
+		bc.Agents[id] = ag
+	}
+	return reflect.DeepEqual(ac, bc)
+}
+
+func (d *Daemon) rpcReload(ctx context.Context, requestedPath string) (*ReloadResult, error) {
+	d.reloadMu.Lock()
+	defer d.reloadMu.Unlock()
+
+	if requestedPath == "" || filepath.Clean(requestedPath) != filepath.Clean(d.cfgPath) {
+		return nil, fmt.Errorf("up.reload config path %q does not match daemon config %q", requestedPath, d.cfgPath)
+	}
+	loaded, err := config.Load(d.cfgPath)
+	if err != nil {
+		return nil, fmt.Errorf("reload config: %w", err)
+	}
+	if !configEqualExceptStaticTurns(d.cfg, loaded) {
+		return nil, fmt.Errorf("configuration changed outside static max_turns; restart required")
+	}
+
+	applied := d.appliedStaticTurns
+	if applied == nil {
+		applied = make(map[string]int, len(d.cfg.Agents))
+		for id, ac := range d.cfg.Agents {
+			applied[id] = ac.MaxTurns
+		}
+		d.appliedStaticTurns = applied
+	}
+
+	changes := make([]ReloadChange, 0)
+	deltas := make(map[string]int)
+	for id, ac := range loaded.Agents {
+		old, ok := applied[id]
+		if !ok {
+			return nil, fmt.Errorf("agent membership changed; restart required")
+		}
+		if ac.MaxTurns == old {
+			continue
+		}
+		deltas[id] = ac.MaxTurns - old
+		changes = append(changes, ReloadChange{AgentID: id, OldMaxTurns: old, NewMaxTurns: ac.MaxTurns})
+	}
+	sort.Slice(changes, func(i, j int) bool { return changes[i].AgentID < changes[j].AgentID })
+	if len(deltas) == 0 {
+		return &ReloadResult{Changes: changes}, nil
+	}
+	if err := d.store.AdjustStaticTurnLimits(ctx, deltas); err != nil {
+		return nil, fmt.Errorf("adjust static turn limits: %w", err)
+	}
+	for id, delta := range deltas {
+		applied[id] += delta
+	}
+	d.rec.TriggerReconcile()
+	return &ReloadResult{Changes: changes}, nil
+}
+
 func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 	defer conn.Close()
 	sc := bufio.NewScanner(conn)
@@ -125,6 +206,21 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 				_ = json.Unmarshal(req.Params, &p)
 			}
 			res, err := d.rpcStatus(ctx, p.Verbose)
+			if err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+			} else {
+				_ = writeLine(rpcResp{OK: true, Result: res})
+			}
+
+		case "up.reload":
+			var p struct {
+				ConfigPath string `json:"config_path"`
+			}
+			if err := json.Unmarshal(req.Params, &p); err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+				continue
+			}
+			res, err := d.rpcReload(ctx, p.ConfigPath)
 			if err != nil {
 				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
 			} else {

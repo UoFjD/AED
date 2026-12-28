@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -180,8 +181,22 @@ func cmdUp(args []string) error {
 	}
 	if started {
 		fmt.Printf("aed instance %q started (run=%s, mqtt=%s)\n", cfg.Instance.Name, paths.RunSock, paths.MQTTSock)
-	} else {
-		fmt.Printf("aed instance %q already running (run=%s, mqtt=%s)\n", cfg.Instance.Name, paths.RunSock, paths.MQTTSock)
+		return nil
+	}
+	cl, err := daemon.Dial(paths.RunSock)
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	res, err := cl.Reload(context.Background(), cfg.ConfigPath)
+	if err != nil {
+		return err
+	}
+	changes := append([]daemon.ReloadChange(nil), res.Changes...)
+	sort.Slice(changes, func(i, j int) bool { return changes[i].AgentID < changes[j].AgentID })
+	fmt.Printf("aed instance %q already running (run=%s, mqtt=%s)\n", cfg.Instance.Name, paths.RunSock, paths.MQTTSock)
+	for _, ch := range changes {
+		fmt.Printf("agent %s max_turns: %d -> %d\n", ch.AgentID, ch.OldMaxTurns, ch.NewMaxTurns)
 	}
 	return nil
 }

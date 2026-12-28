@@ -20,6 +20,7 @@ import (
 
 type Daemon struct {
 	cfg        *config.Config
+	cfgPath    string
 	paths      config.Paths
 	aedBinPath string
 
@@ -36,6 +37,9 @@ type Daemon struct {
 	shutdownFunc context.CancelFunc
 	permWatchers map[int]chan harness.PermissionRequest
 	nextPermWID  int
+
+	reloadMu           sync.Mutex
+	appliedStaticTurns map[string]int
 }
 
 func New(cfgPath, aedBinPath string) (*Daemon, error) {
@@ -56,6 +60,7 @@ func New(cfgPath, aedBinPath string) (*Daemon, error) {
 	}
 	return &Daemon{
 		cfg:          cfg,
+		cfgPath:      cfg.ConfigPath,
 		paths:        paths,
 		aedBinPath:   aedBinPath,
 		permWatchers: make(map[int]chan harness.PermissionRequest),

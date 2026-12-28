@@ -103,6 +103,17 @@ func (c *Client) Down(ctx context.Context) error {
 	return c.call("down", nil, nil)
 }
 
+func (c *Client) Reload(ctx context.Context, configPath string) (*ReloadResult, error) {
+	var res ReloadResult
+	if err := c.call("up.reload", map[string]string{"config_path": configPath}, &res); err != nil {
+		return nil, err
+	}
+	if res.Changes == nil {
+		res.Changes = []ReloadChange{}
+	}
+	return &res, nil
+}
+
 func (c *Client) Pub(ctx context.Context, topic, payloadJSON string) (int64, int, error) {
 	var res struct {
 		Seq int64 `json:"seq"`
