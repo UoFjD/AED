@@ -523,7 +523,7 @@ func (s *Server) toolLease(ctx context.Context, ag *store.Agent, raw json.RawMes
 	switch in.Action {
 	case "acquire":
 		if in.Resource == "role/master" {
-			return nil, fmt.Errorf("[EPERM] cannot acquire role/master directly; use transfer or aed master set")
+			return nil, fmt.Errorf("[EPERM] cannot acquire role/master directly")
 		}
 		if !config.HasCapability(ag.Capabilities, "lease:"+in.Resource) {
 			return nil, fmt.Errorf("[EPERM] agent %q lacks lease capability for %q", ag.ID, in.Resource)
@@ -574,7 +574,7 @@ func (s *Server) toolLease(ctx context.Context, ag *store.Agent, raw json.RawMes
 
 	case "release":
 		if in.Resource == "role/master" {
-			return nil, fmt.Errorf("[EPERM] cannot release role/master directly; use transfer or aed master set")
+			return nil, fmt.Errorf("[EPERM] cannot release role/master directly")
 		}
 		if !config.HasCapability(ag.Capabilities, "lease:"+in.Resource) {
 			return nil, fmt.Errorf("[EPERM] agent %q lacks lease capability for %q", ag.ID, in.Resource)
@@ -591,8 +591,8 @@ func (s *Server) toolLease(ctx context.Context, ag *store.Agent, raw json.RawMes
 		if in.TargetAgent == "" {
 			return nil, fmt.Errorf("[EINVAL] target_agent is required for transfer")
 		}
-		if in.Resource == "role/master" && !s.cfg.Instance.AllowAgentMasterTransfer {
-			return nil, fmt.Errorf("[EPERM] agent-initiated role/master transfer is disabled; use 'aed master set' or enable instance.allow_agent_master_transfer")
+		if in.Resource == "role/master" {
+			return nil, fmt.Errorf("[EPERM] only human operators can change role/master")
 		}
 		if !config.HasCapability(ag.Capabilities, "lease:"+in.Resource) {
 			return nil, fmt.Errorf("[EPERM] agent %q lacks lease capability for %q", ag.ID, in.Resource)
@@ -606,10 +606,6 @@ func (s *Server) toolLease(ctx context.Context, ag *store.Agent, raw json.RawMes
 				return nil, fmt.Errorf("[ESTALE] agent %q does not hold lease %q", ag.ID, in.Resource)
 			}
 			return nil, err
-		}
-		if in.Resource == "role/master" {
-			snap, _ := json.Marshal(map[string]any{"holder": lease.Holder, "epoch": lease.Epoch})
-			_ = s.hub.PublishRetained("sys/instance/master", snap)
 		}
 		return map[string]any{
 			"transferred": true,

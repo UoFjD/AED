@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -291,7 +289,7 @@ func (r *turnRecorder) handleToolUpdateLocked(updateKind string, u map[string]an
 	}
 
 	outText := extractToolOutputText(u)
-	exitCode := extractToolExitCode(u, outText)
+	exitCode := extractToolExitCode(u)
 	isTerminal := status == "completed" || status == "failed" || status == "cancelled"
 
 	// Emit tool_call once when non-pending (or when already terminal), so deferred pending calls capture rawInput.
@@ -499,9 +497,7 @@ func extractToolOutputText(u map[string]any) string {
 	return b.String()
 }
 
-var agyExitCodeRe = regexp.MustCompile(`(?m)^Command exited with code (\d+)\b`)
-
-func extractToolExitCode(u map[string]any, outText string) *int {
+func extractToolExitCode(u map[string]any) *int {
 	intFromAny := func(v any) (int, bool) {
 		switch n := v.(type) {
 		case float64:
@@ -534,20 +530,6 @@ func extractToolExitCode(u map[string]any, outText string) *int {
 				if n, ok := intFromAny(meta[k]); ok {
 					return &n
 				}
-			}
-		}
-		if outStr, _ := ro["output"].(string); outStr != "" {
-			if m := agyExitCodeRe.FindStringSubmatch(outStr); len(m) == 2 {
-				if n, err := strconv.Atoi(m[1]); err == nil {
-					return &n
-				}
-			}
-		}
-	}
-	if outText != "" {
-		if m := agyExitCodeRe.FindStringSubmatch(outText); len(m) == 2 {
-			if n, err := strconv.Atoi(m[1]); err == nil {
-				return &n
 			}
 		}
 	}

@@ -361,7 +361,7 @@ CREATE INDEX idx_file_touches_path ON file_touches(file_path, turn_id DESC);
 - **入参**：`action` (`"acquire" | "release" | "transfer"`), `resource` (`string`), `scope` (`"turn" | integer` 秒数), `target_agent` (`string`, `transfer` 时必填)。
 - **行为**：
   - `acquire`：若当前 `holder IS NULL` 或 `expires_at <= now` 或 `holder == caller`，原子执行 `epoch = epoch + 1, holder = caller`，返回 `{ "granted": true, "epoch": 19, "expires_at": ... }`；否则返回 `{ "granted": false, "current_holder": "...", "expires_at": ... }`。
-  - `role/master` 特殊保护：普通 Agent 不可 `acquire("role/master")`，仅允许当前 Master 调用 `transfer`（需具备 `lease:role/master` 权限）或由人类通过 `aed master set <agent>` 强制抢占并递增 `epoch`。
+  - `role/master` 特殊保护：所有 Agent 均不可对该资源执行 acquire、release 或 transfer。由人类通过 `aed master set <agent>` 交接并递增 `epoch`。
 
 ### 5.8 `aed_spawn`（按 `cap:spawn` 动态暴露）
 - **入参**：`name` (`string`), `mode` (`"fork_self"` 或 `aed.toml` 中的 `preset` 名), `capabilities` (`array<string>`), `max_turns` (`integer`), `ttl_sec` (`integer`), `worktree` (`"shared" | "isolated"`), `initial_prompt` (`string`, optional)。

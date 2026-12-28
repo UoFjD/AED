@@ -135,15 +135,35 @@ func TestTurnRecorderExtractsNestedACPContentAndExitCodes(t *testing.T) {
 		t.Fatalf("c1 tool_result ContentText missing nested output: %q", results[0].ContentText)
 	}
 
-	// Verify c3 agy exit code = 1
-	if results[2].ExitCode == nil || *results[2].ExitCode != 1 {
-		t.Fatalf("c3 agy tool_result ExitCode=%v, want 1", results[2].ExitCode)
+	// The legacy agy message remains searchable evidence, not a numeric exit field.
+	if results[2].ExitCode != nil || !strings.Contains(results[2].ContentText, "Command exited with code 1.") ||
+		!strings.Contains(results[2].RawJSON, "FAIL example.com/minidb/pkg/bloom") {
+		t.Fatalf("unexpected text-only agy result: %+v", results[2])
+	}
+	hits, err := st.SearchTranscript(ctx, "w1", &turnID, "exited", 10)
+	if err != nil || len(hits) != 1 || hits[0].ID != results[2].ID {
+		t.Fatalf("legacy agy evidence: hits=%v err=%v", hits, err)
 	}
 
 	// Verify FTS5 search finds the opencode error message in content_text
-	hits, err := st.SearchTranscript(ctx, "w1", nil, "No tool named", 10)
+	hits, err = st.SearchTranscript(ctx, "w1", nil, "No tool named", 10)
 	if err != nil || len(hits) == 0 {
 		t.Fatalf("FTS5 failed to find tool error in content_text: err=%v hits=%d", err, len(hits))
+	}
+}
+
+func TestQuotedExitStatusDoesNotImplySuccess(t *testing.T) {
+	st, id := newObsTestStore(t)
+	rec := newTurnRecorder(st, id, "w1", "local", t.TempDir())
+	rec.HandleUpdate(json.RawMessage(`{"update":{"sessionUpdate":"tool_call_update","toolCallId":"log","status":"failed","rawOutput":{"output":"example\nCommand exited with code 0."}}}`))
+	rec.Flush()
+	items, err := st.GetTranscriptItems(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 || items[1].Kind != "tool_result" || items[1].ExitCode != nil ||
+		items[1].ContentText != "example\nCommand exited with code 0." {
+		t.Fatalf("unexpected failure transcript: %+v", items)
 	}
 }
 

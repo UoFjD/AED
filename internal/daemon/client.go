@@ -31,8 +31,6 @@ func Dial(sockPath string) (*Client, error) {
 	return &Client{sockPath: sockPath, conn: conn, sc: sc}, nil
 }
 
-func (c *Client) SockPath() string { return c.sockPath }
-
 func (c *Client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

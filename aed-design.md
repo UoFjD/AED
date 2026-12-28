@@ -117,7 +117,7 @@ flowchart TB
 1. **三层记忆金字塔（补齐 Event 与 Raw Transcript 之间的断层）**：
    - **L1 瞬时事件流（`events`）**：告诉相关方“刚刚发生了什么变化”，触发电平唤醒。
    - **L2 版本化状态槽（`slots`）**：团队共享的“结构化活病历”（如模块接口定义、已排除假设列表、最新综合时序指标）。强制 `expected_version` CAS 乐观锁更新，变更时自动广播结构化字段 Diff 并同步至 MQTT Retained。
-   - **L3 结构化原始轨迹（`transcripts` + `file_touches`）**：垫底的司法取证层。完整保留工具名、退出码、触碰文件路径与 Token 水位，支持 FTS5 检索与精确文件溯源，绝不糊成无结构纯文本。
+   - **L3 结构化原始轨迹（`transcripts` + `file_touches`）**：垫底的司法取证层。完整保留工具名、客户端结构化上报的退出码（缺失时为未知，不从正文推断）、触碰文件路径与 Token 水位，支持 FTS5 检索与精确文件溯源，绝不糊成无结构纯文本。
 2. **闭合责任契约（`obligations`）**：
    - 显式跟踪每一次需要交付结果的委派（`open -> claimed -> resolved | blocked | cancelled`）。
    - 消除自由 Pub/Sub 中“回调 Topic 拼写漂移导致死等”的顽疾，并赋予内核 **100% 机械判定静默死锁（Quiescent Deadlock）** 的能力：当全场无活动推理且无外部挂起等待，但仍存在未闭合 `obligation` 时，系统必定漏单卡死，由内核主动触发告警中断。
@@ -165,7 +165,7 @@ Topic 命名空间按权限划分为五个顶层域，内部 Agent 与外部 MQT
 | `aed_inspect` | Plan 9 `/proc` + `pread()` | 统一只读 URI 查询：`aed://proc`、`aed://inbox`、`aed://slot/...`、`aed://obligation/...`、`aed://bus/...`、`aed://transcript/...`、`aed://files/...`。 |
 | `aed_slot` | 带版本 CAS 的共享内存槽 | 基于 `expected_version` 原子读写结构化共享状态槽，冲突返回 `ECAS_CONFLICT` 与最新值。 |
 | `aed_obligation` | RPC Future / 微内核 Reply Cap | 创建、认领、阻塞、取消或结单（`resolve`）责任契约，支持强制校验干净 Git 提交。 |
-| `aed_lease` | Chubby / etcd 租约 + 单调纪元 | 申请、释放或定向移交（`transfer`，用于 Master Pivot）带期限的资源租约，返回单调递增的 `epoch`。 |
+| `aed_lease` | Chubby / etcd 租约 + 单调纪元 | 申请、释放或定向移交（`transfer`，仅普通资源）带期限的资源租约，返回单调递增的 `epoch`。 |
 | `aed_spawn`* | `fork/exec` + Capsicum + `cgroups` | *（仅对具备 `cap:spawn` 的节点暴露）* 从预设白名单启动新 Agent，或通过 `fork_self` + 独立 `git worktree` 创建定额投机试错分身。 |
 
 *(注：普通无派生权限的 Worker 在 `tools/list` 中仅可见前 7 项，保持极低认知负担。)*

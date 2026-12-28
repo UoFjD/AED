@@ -69,17 +69,14 @@ func TestRealClaudeACPMCPServerDiscoverAndToolsCall(t *testing.T) {
 	}
 }
 
-// GPT §5.3: Default human-only Master Pivot rejects agent transfer unless allow_agent_master_transfer=true.
-func TestMasterTransferBlockedByDefaultUnlessOptedIn(t *testing.T) {
+func TestMasterTransferRejectsWildcardLeaseHolder(t *testing.T) {
 	srv, _, _, _, _, _ := setupMCP(t)
-
-	// Default config has AllowAgentMasterTransfer = false -> must return [EPERM]
 	_, err := callJSON(t, srv, "arch", "aed_lease", map[string]any{
 		"action":       "transfer",
 		"resource":     "role/master",
 		"target_agent": "worker",
 	})
 	if err == nil || !strings.Contains(err.Error(), "[EPERM]") {
-		t.Fatalf("expected [EPERM] for agent role/master transfer by default, got %v", err)
+		t.Fatalf("expected [EPERM] for agent role/master transfer, got %v", err)
 	}
 }

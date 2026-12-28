@@ -215,7 +215,7 @@ func baseToolDefs() []ToolDef {
 		},
 		{
 			Name:        "aed_lease",
-			Description: "Acquire, release, or transfer fenced resource leases (turn-scoped, TTL-scoped, or role/master transfer).",
+			Description: "Acquire, release, or transfer fenced resource leases. Only human operators can change role/master.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"action", "resource"},

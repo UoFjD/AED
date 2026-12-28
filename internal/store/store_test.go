@@ -28,9 +28,14 @@ func TestStoreSlotCASAndTopLevelDiff(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 
-	slot, diff, err := st.UpsertSlotCAS(ctx, "rtl/lsu/ports", 0, `{"width":64,"stages":2}`, "init ports", "agent:lsu", nil)
+	const key = "rtl/lsu/ports"
+	write := func(version int, value, summary, sender string) (*store.Slot, store.SlotDiff, *store.Event, error) {
+		return st.UpsertSlotCASWithEvent(ctx, key, version, value, summary, sender, nil,
+			store.Event{Topic: "bus/slot/" + key + "/updated", Sender: sender})
+	}
+	slot, diff, _, err := write(0, `{"width":64,"stages":2}`, "init ports", "agent:lsu")
 	if err != nil {
-		t.Fatalf("initial UpsertSlotCAS failed: %v", err)
+		t.Fatalf("initial slot CAS failed: %v", err)
 	}
 	if slot.Version != 1 {
 		t.Fatalf("version = %d, want 1", slot.Version)
@@ -40,7 +45,7 @@ func TestStoreSlotCASAndTopLevelDiff(t *testing.T) {
 	}
 
 	// Wrong expected_version must return ErrCASConflict with latest slot
-	cur, _, err := st.UpsertSlotCAS(ctx, "rtl/lsu/ports", 0, `{"width":32}`, "stale write", "agent:arch", nil)
+	cur, _, _, err := write(0, `{"width":32}`, "stale write", "agent:arch")
 	if !errors.Is(err, store.ErrCASConflict) {
 		t.Fatalf("err = %v, want ErrCASConflict", err)
 	}
@@ -49,9 +54,9 @@ func TestStoreSlotCASAndTopLevelDiff(t *testing.T) {
 	}
 
 	// Valid CAS update computes added/changed/removed
-	slot2, diff2, err := st.UpsertSlotCAS(ctx, "rtl/lsu/ports", 1, `{"width":128,"bypass":true}`, "widen to 128", "agent:lsu", nil)
+	slot2, diff2, _, err := write(1, `{"width":128,"bypass":true}`, "widen to 128", "agent:lsu")
 	if err != nil {
-		t.Fatalf("second UpsertSlotCAS failed: %v", err)
+		t.Fatalf("second slot CAS failed: %v", err)
 	}
 	if slot2.Version != 2 {
 		t.Fatalf("version = %d, want 2", slot2.Version)

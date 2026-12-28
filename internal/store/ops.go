@@ -216,13 +216,6 @@ func (s *Store) CheckSpawnSlots(ctx context.Context, ag *Agent, name string, cap
 	return nil
 }
 
-func (s *Store) CountActiveChildren(ctx context.Context, parentID string) (int, error) {
-	var n int
-	err := s.rdb.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM agents WHERE parent_id = ? AND state != 'stopped'`, parentID).Scan(&n)
-	return n, err
-}
-
 func (s *Store) ListActiveChildren(ctx context.Context, parentID string) ([]Agent, error) {
 	return s.queryAgents(ctx,
 		`SELECT `+agentCols+` FROM agents WHERE parent_id = ? AND state != 'stopped'`, parentID)
@@ -741,15 +734,6 @@ func (s *Store) ListArmedWaits(ctx context.Context, agentID string) ([]Wait, err
 	return out, rows.Err()
 }
 
-func (s *Store) TriggerWait(ctx context.Context, waitID, triggeredByJSON string) error {
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
-	_, err := s.wdb.ExecContext(ctx,
-		`UPDATE waits SET status = 'triggered', triggered_by_json = ? WHERE id = ? AND status = 'armed'`,
-		triggeredByJSON, waitID)
-	return err
-}
-
 // ExpireChild owns the live-to-stopped edge. Startup suspension and normal
 // shutdown never refund here: restart derives caps from descendant usage.
 func (s *Store) ExpireChild(ctx context.Context, id string, now int64) (bool, error) {
@@ -857,24 +841,6 @@ func upsertSlotCAS(ctx context.Context, tx *sql.Tx, key string, expectedVersion 
 		Key: key, Version: nextVer, ContentJSON: contentJSON, Summary: summary,
 		UpdatedBy: updatedBy, UpdatedTurnID: turnID, UpdatedAt: now,
 	}, diff, nil
-}
-
-func (s *Store) UpsertSlotCAS(ctx context.Context, key string, expectedVersion int, contentJSON, summary, updatedBy string, turnID *int64) (*Slot, SlotDiff, error) {
-	s.wmu.Lock()
-	defer s.wmu.Unlock()
-	tx, err := s.wdb.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, SlotDiff{}, err
-	}
-	defer tx.Rollback()
-	sl, diff, err := upsertSlotCAS(ctx, tx, key, expectedVersion, contentJSON, summary, updatedBy, turnID)
-	if err != nil {
-		return sl, diff, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, SlotDiff{}, err
-	}
-	return sl, diff, nil
 }
 
 // UpsertSlotCASWithEvent atomically applies the slot CAS and inserts its

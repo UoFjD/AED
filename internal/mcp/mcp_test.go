@@ -337,13 +337,6 @@ func TestLeaseMasterProtectionSlotCASInspectAndSpawnQuota(t *testing.T) {
 		t.Fatalf("expected [EPERM] acquiring role/master, got %v", err)
 	}
 
-	// Arch transfers role/master to worker (when explicitly opted in via AllowAgentMasterTransfer) -> epoch increments to 2
-	// Note: default behavior (blocked) is tested in p0_fixes_test.go.
-	// Re-configure via explicit opt-in helper:
-	// First verify transfer works when enabled on a dedicated server instance or direct config flag.
-	_ = st
-	_ = sp
-
 	// Slot CAS create & conflict
 	if _, err := callJSON(t, srv, "worker", "aed_slot", map[string]any{
 		"key": "rtl/lsu/if", "expected_version": 0, "value": map[string]any{"w": 64}, "summary": "v1",

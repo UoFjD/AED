@@ -118,6 +118,8 @@ python3 "$AED_HOME/scripts/observe.py" "$WS" --summary
 
 脚本用 Python 3.9+ 和 SQLite 只读打开当前工作区。第一条脚本命令仅返回最近的 12 轮、12 项责任和 20 条事件。第二条按实际 Turn ID 展开工具分组、退出码、证据 ID 和发出事件。第三条运行[轨迹 SQL](trajectory.sql)，覆盖整个实例，建议在里程碑使用。时间为 Unix 毫秒。默认不输出正文、参数、原始事件载荷或凭据，部分客户端把完整 Shell 命令写进工具名，脚本只用轮内编号 tool_group 表示相同标题，不能跨轮比较。主题名和标识仍可能敏感。停机后仍可从数据库查询。
 
+新记录的 `exit_code` 只取客户端结构化数值。脚本中的 `null` 或 Inspect 中缺失该字段表示未知，不能按成功计。旧记录可能包含文本推断值，不回填。仅有文本提示时，先在对应 Turn 搜索 `exited`，未命中可按 item ID 读取 `?item_id=<id>&full=true` 查看原始输出。验收提交仍须独立运行检查并记录实际退出码。
+
 | 现象 | 优先核查 | 判断边界 |
 |---|---|---|
 | 没有唤醒 | topic、effective_target、TTL、Mask、Wake 起点、Wait 和可用轮次 | Inbox ACK 不撤销 Wake。仅有游标差距不能推断丢失 |

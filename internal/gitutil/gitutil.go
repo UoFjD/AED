@@ -134,24 +134,6 @@ func DirtyFiles(ctx context.Context, host, worktreePath string, sshArgs []string
 	return CheckClean(ctx, host, worktreePath, sshArgs)
 }
 
-func DiffFiles(ctx context.Context, host, worktreePath string, sshArgs []string, fromSHA, toSHA string) ([]string, error) {
-	if fromSHA == "" || toSHA == "" || fromSHA == toSHA {
-		return nil, nil
-	}
-	out, err := runGit(ctx, defaultRunner, host, worktreePath, sshArgs, "diff", "--name-only", fromSHA, toSHA)
-	if err != nil {
-		return nil, err
-	}
-	var files []string
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			files = append(files, line)
-		}
-	}
-	return files, nil
-}
-
 func SampleAnchor(ctx context.Context, host, worktreePath string, sshArgs []string) (*store.GitAnchor, error) {
 	return SampleAnchorWithRunner(ctx, defaultRunner, host, worktreePath, sshArgs)
 }

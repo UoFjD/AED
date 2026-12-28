@@ -76,7 +76,10 @@ func TestHubRestartRepublishesRetainedSnapshotsWithoutDuplicateEvents(t *testing
 	if _, err := st.EndTurn(ctx, turn.ID, nil, 42, 0, 0, "end_turn"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := st.UpsertSlotCAS(ctx, "build/state", 0, `{"phase":"ok"}`, "initial state", "agent:arch", &turn.ID); err != nil {
+	_, _, updated, err := st.UpsertSlotCASWithEvent(ctx, "build/state", 0, `{"phase":"ok"}`, "initial state", "agent:arch", &turn.ID, store.Event{
+		Topic: "bus/slot/build/state/updated", Sender: "agent:arch", CausationTurnID: &turn.ID,
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.ForceSetMaster(ctx, "arch"); err != nil {
@@ -90,7 +93,7 @@ func TestHubRestartRepublishesRetainedSnapshotsWithoutDuplicateEvents(t *testing
 	if err := hb.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	first, err := hb.Ingress(ctx, hub.IngressRequest{
+	persisted, err := hb.Ingress(ctx, hub.IngressRequest{
 		Topic:       "bus/persisted",
 		Sender:      "human:test",
 		PayloadJSON: `{"keep":true}`,
@@ -120,8 +123,9 @@ func TestHubRestartRepublishesRetainedSnapshotsWithoutDuplicateEvents(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(evs) != 1 || evs[0].Seq != first.Event.Seq || evs[0].Topic != "bus/persisted" || evs[0].PayloadJSON != `{"keep":true}` {
-		t.Fatalf("events after restart = %+v, want single original event", evs)
+	if !reflect.DeepEqual(evs, []store.Event{*updated, persisted.Event}) ||
+		evs[1].Topic != "bus/persisted" || evs[1].PayloadJSON != `{"keep":true}` {
+		t.Fatalf("events after restart = %+v, want original slot update and persisted event in order", evs)
 	}
 
 	cl, ack := dialMQTT(t, "unix", paths.MQTTSock, "retained-observer", "observer", "")

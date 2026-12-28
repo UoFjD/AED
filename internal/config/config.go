@@ -20,16 +20,15 @@ type Config struct {
 }
 
 type InstanceConfig struct {
-	Name                     string `toml:"name"`
-	Workspace                string `toml:"workspace"`
-	WorkspaceAbs             string `toml:"-"`
-	InitialMaster            string `toml:"initial_master"`
-	MaxGroundingTTL          int    `toml:"max_grounding_ttl"`
-	WakeDebounceMS           int    `toml:"wake_debounce_ms"`
-	DefaultLeaseTTLSec       int    `toml:"default_lease_ttl_sec"`
-	AllowAgentMasterTransfer bool   `toml:"allow_agent_master_transfer"`
-	MaxConcurrentTurns       int    `toml:"max_concurrent_turns"`
-	MaxTotalTurns            int    `toml:"max_total_turns"`
+	Name               string `toml:"name"`
+	Workspace          string `toml:"workspace"`
+	WorkspaceAbs       string `toml:"-"`
+	InitialMaster      string `toml:"initial_master"`
+	MaxGroundingTTL    int    `toml:"max_grounding_ttl"`
+	WakeDebounceMS     int    `toml:"wake_debounce_ms"`
+	DefaultLeaseTTLSec int    `toml:"default_lease_ttl_sec"`
+	MaxConcurrentTurns int    `toml:"max_concurrent_turns"`
+	MaxTotalTurns      int    `toml:"max_total_turns"`
 }
 
 type MQTTConfig struct {

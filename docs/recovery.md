@@ -14,7 +14,7 @@
 
 ## 2. 主控交接
 
-1. 人工确认新主控具备所需能力（如 `inspect:*`、`obligation:*`、对应 `sub:`/`wake:`）；执行 `aed master -c config.toml set <new_master>`（`-c` 放在 `set` 前）。MCP `aed_lease` 的 `acquire`/`release` 对 `role/master` 均返回 `[EPERM]`；Agent 间 `transfer`（`target_agent` 必填）默认被禁用，仅实例显式开启 `instance.allow_agent_master_transfer` 且调用者持有 `lease:role/master` 时才可用。
+1. 人工确认新主控具备所需能力（如 `inspect:*`、`obligation:*`、对应 `sub:`/`wake:`）；执行 `aed master -c config.toml set <new_master>`（`-c` 放在 `set` 前）。MCP `aed_lease` 对 `role/master` 的 acquire、release 和 transfer 均返回 `[EPERM]`。旧配置 `instance.allow_agent_master_transfer` 不再生效，依赖自主交接的部署须改由人类操作。普通资源仍支持 transfer。
 2. 交接内容由人工整理并发送：未结或已取消的 Obligation ID、旧 Worker 的分支、提交、未提交文件和已执行的外部副作用（构建、测试、发布等）、旧主控的待办。不要把旧 wait 当作新主控的等待：旧主控的 `aed_await` 仍归旧 Agent；新主控须自行调用 `aed_await`（`timeout_sec` 必填且 1..86400；`any_topics`/`all_topics` 需对应 `sub:<filter>`；`obligations` 需全部进入 `resolved`/`blocked`/`cancelled`；新的 `aed_await` 会取消调用者先前的 armed wait）。
 
 ## 3. 用现有 cancel + open 重派停摆 Worker 的责任
