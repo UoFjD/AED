@@ -68,10 +68,11 @@ type pendingDebounce struct {
 }
 
 type humanPromptReq struct {
-	text     string
-	eventSeq int64
-	onUpdate func(any)
-	done     chan humanPromptResp
+	text      string
+	eventSeq  int64
+	onUpdate  func(any)
+	done      chan humanPromptResp
+	cancelled bool
 }
 
 type humanPromptResp struct {
@@ -274,6 +275,71 @@ func (r *Reconciler) CancelMasterTurn(ctx context.Context) error {
 	return nil
 }
 
+func masterEligibilityError(masterID string, agents []store.Agent) error {
+	if masterID == "" {
+		return fmt.Errorf("no eligible master (role/master has no holder)")
+	}
+	for _, ag := range agents {
+		if ag.ID != masterID {
+			continue
+		}
+		if ag.State == "fault" {
+			return fmt.Errorf("no eligible master (master %q is fault)", masterID)
+		}
+		if ag.State == "stopped" {
+			return fmt.Errorf("no eligible master (master %q is stopped)", masterID)
+		}
+		if ag.TurnsUsed >= ag.MaxTurns {
+			return fmt.Errorf("no eligible master (master %q exhausted max_turns)", masterID)
+		}
+		return nil
+	}
+	return fmt.Errorf("no eligible master (master %q not found)", masterID)
+}
+
+func (r *Reconciler) currentMasterEligibilityError(ctx context.Context) error {
+	lease, err := r.store.GetLease(ctx, "role/master")
+	if err != nil {
+		if err == store.ErrNotFound {
+			return fmt.Errorf("human prompt rejected: no eligible master (role/master lease not found)")
+		}
+		return fmt.Errorf("human prompt rejected: no eligible master (read role/master: %w)", err)
+	}
+	agents, err := r.store.ListAgents(ctx)
+	if err != nil {
+		return fmt.Errorf("human prompt rejected: no eligible master (list agents: %w)", err)
+	}
+	if err := masterEligibilityError(lease.Holder, agents); err != nil {
+		return fmt.Errorf("human prompt rejected: %w", err)
+	}
+	return nil
+}
+
+func (r *Reconciler) failQueuedHumanPrompts(err error) {
+	r.mu.Lock()
+	reqs := r.humanQueue
+	r.humanQueue = nil
+	for _, req := range reqs {
+		req.cancelled = true
+	}
+	r.mu.Unlock()
+	for _, req := range reqs {
+		req.done <- humanPromptResp{err: err}
+	}
+}
+
+func (r *Reconciler) cancelQueuedHumanPrompt(req *humanPromptReq) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	req.cancelled = true
+	for i, queued := range r.humanQueue {
+		if queued == req {
+			r.humanQueue = append(r.humanQueue[:i], r.humanQueue[i+1:]...)
+			break
+		}
+	}
+}
+
 func (r *Reconciler) QueueHumanPrompt(ctx context.Context, text string, onUpdate func(any)) (*TurnOutput, error) {
 	payload, _ := json.Marshal(map[string]string{"prompt": text})
 	res, err := r.hub.Ingress(ctx, hub.IngressRequest{
@@ -285,6 +351,16 @@ func (r *Reconciler) QueueHumanPrompt(ctx context.Context, text string, onUpdate
 		return nil, err
 	}
 
+	r.mu.Lock()
+	flatlined := r.flatlined
+	r.mu.Unlock()
+	if flatlined {
+		return nil, fmt.Errorf("human prompt rejected: instance is flatlined")
+	}
+	if err := r.currentMasterEligibilityError(ctx); err != nil {
+		return nil, err
+	}
+
 	req := &humanPromptReq{
 		text:     text,
 		eventSeq: res.Event.Seq,
@@ -292,6 +368,10 @@ func (r *Reconciler) QueueHumanPrompt(ctx context.Context, text string, onUpdate
 		done:     make(chan humanPromptResp, 1),
 	}
 	r.mu.Lock()
+	if r.flatlined {
+		r.mu.Unlock()
+		return nil, fmt.Errorf("human prompt rejected: instance is flatlined")
+	}
 	r.humanQueue = append(r.humanQueue, req)
 	r.mu.Unlock()
 	r.TriggerReconcile()
@@ -300,7 +380,13 @@ func (r *Reconciler) QueueHumanPrompt(ctx context.Context, text string, onUpdate
 	case resp := <-req.done:
 		return resp.out, resp.err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		r.cancelQueuedHumanPrompt(req)
+		select {
+		case resp := <-req.done:
+			return resp.out, resp.err
+		default:
+			return nil, ctx.Err()
+		}
 	}
 }
 
@@ -318,6 +404,10 @@ func (r *Reconciler) loop() {
 			r.reconcileOnce()
 		}
 	}
+}
+
+func isHumanACPInboxMasterEvent(ev store.Event) bool {
+	return ev.Sender == "human:acp" && ev.Topic == "inbox/master"
 }
 
 type wakeCandidate struct {
@@ -341,6 +431,7 @@ func (r *Reconciler) reconcileOnce() {
 	r.mu.Lock()
 	if r.flatlined {
 		r.mu.Unlock()
+		r.failQueuedHumanPrompts(fmt.Errorf("human prompt rejected: instance is flatlined"))
 		return
 	}
 	r.mu.Unlock()
@@ -389,6 +480,15 @@ func (r *Reconciler) reconcileOnce() {
 		masterID = lease.Holder
 	}
 
+	r.mu.Lock()
+	hasQueuedHumanPrompts := len(r.humanQueue) > 0
+	r.mu.Unlock()
+	if hasQueuedHumanPrompts {
+		if err := masterEligibilityError(masterID, agents); err != nil {
+			r.failQueuedHumanPrompts(fmt.Errorf("human prompt rejected: %w", err))
+		}
+	}
+
 	anyRunning := false
 	for _, ag := range agents {
 		if ag.State == "stopped" || ag.State == "fault" {
@@ -424,9 +524,14 @@ func (r *Reconciler) reconcileOnce() {
 		if ag.ID == masterID {
 			r.mu.Lock()
 			var hreq *humanPromptReq
-			if len(r.humanQueue) > 0 {
+			for len(r.humanQueue) > 0 {
 				hreq = r.humanQueue[0]
 				r.humanQueue = r.humanQueue[1:]
+				if hreq.cancelled {
+					hreq = nil
+					continue
+				}
+				break
 			}
 			r.mu.Unlock()
 			if hreq != nil {
@@ -504,6 +609,15 @@ func (r *Reconciler) evaluateAgent(ctx context.Context, ag store.Agent, now int6
 			continue
 		}
 		if ev.Sender == "agent:"+ag.ID {
+			if !sawPendingMatch && !ag.MaskNonIRQ {
+				contiguousSafeSeq = ev.Seq
+			}
+			continue
+		}
+		// ACP human prompts are delivered only through the dedicated human_prompt queue.
+		// Keep the event audited/inbox-visible, but never let a broad watch or a role
+		// switch turn it into an ordinary subscription wake (before or after dispatch).
+		if isHumanACPInboxMasterEvent(ev) {
 			if !sawPendingMatch && !ag.MaskNonIRQ {
 				contiguousSafeSeq = ev.Seq
 			}
@@ -622,7 +736,7 @@ func (r *Reconciler) evalWaitPredicate(ctx context.Context, w store.Wait, now in
 	if hasAny {
 		anyHit := false
 		for _, ev := range sinceEvs {
-			if ev.GroundingTTL <= 0 || ev.Sender == "agent:"+w.AgentID {
+			if ev.GroundingTTL <= 0 || ev.Sender == "agent:"+w.AgentID || isHumanACPInboxMasterEvent(ev) {
 				continue
 			}
 			for _, f := range w.AnyFilters {
@@ -643,7 +757,7 @@ func (r *Reconciler) evalWaitPredicate(ctx context.Context, w store.Wait, now in
 		for _, f := range w.AllFilters {
 			fHit := false
 			for _, ev := range sinceEvs {
-				if ev.GroundingTTL <= 0 || ev.Sender == "agent:"+w.AgentID {
+				if ev.GroundingTTL <= 0 || ev.Sender == "agent:"+w.AgentID || isHumanACPInboxMasterEvent(ev) {
 					continue
 				}
 				if config.TopicMatch(f, ev.Topic) {
@@ -819,6 +933,10 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) {
 		if cand.humanReq != nil {
 			cand.humanReq.done <- humanPromptResp{err: fmt.Errorf("instance is flatlined")}
 		}
+		return
+	}
+	if cand.humanReq != nil && cand.humanReq.cancelled {
+		r.mu.Unlock()
 		return
 	}
 	if _, running := r.activeTurns[ag.ID]; running {
