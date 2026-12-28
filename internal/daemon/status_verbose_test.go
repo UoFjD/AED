@@ -19,6 +19,14 @@ import (
 func TestStatusVerboseReportsWakeFactsBudgetsAndNoPayloads(t *testing.T) {
 	mockBin := buildMockACP(t)
 	ws, cfgPath := writeTestWorkspace(t, mockBin)
+	cfgRaw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgRaw = []byte(strings.Replace(string(cfgRaw), "wake_debounce_ms = 50", "wake_debounce_ms = 50\nmax_concurrent_turns = 2\nmax_total_turns = 5", 1))
+	if err := os.WriteFile(cfgPath, cfgRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	rtDir, err := os.MkdirTemp("/tmp", "aed-status-")
 	if err != nil {
 		t.Fatal(err)
@@ -77,6 +85,12 @@ func TestStatusVerboseReportsWakeFactsBudgetsAndNoPayloads(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO waits(id,agent_id,armed_at_seq,armed_ttl,any_filters_json,all_filters_json,obligation_ids_json,deadline_ms,status,created_at) VALUES('w_missed','arch',2,5,'["bus/missed"]','[]','[]',?, 'armed', ?)`, deadlineMS, now); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.Exec(`INSERT INTO turns(agent_id,trigger_seqs_json,inherited_ttl,status,wake_type,started_at) VALUES('arch','[]',8,'pending','subscription',?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO turns(agent_id,trigger_seqs_json,inherited_ttl,status,wake_type,started_at) VALUES('arch','[]',8,'running','subscription',?)`, now); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.Exec(`INSERT INTO turns(agent_id,trigger_seqs_json,inherited_ttl,status,wake_type,human_prompt,input_tokens,cached_tokens,output_tokens,stop_reason,started_at,ended_at) VALUES('arch','[6,7]',7,'completed','subscription','SECRET-PROMPT-DO-NOT-SHOW',120,40,30,'end_turn',?,?)`, now, now); err != nil {
 		t.Fatal(err)
 	}
@@ -102,6 +116,13 @@ func TestStatusVerboseReportsWakeFactsBudgetsAndNoPayloads(t *testing.T) {
 	}
 	if st.Verbose.DatabaseBytes <= 0 {
 		t.Fatalf("database bytes = %d, want > 0", st.Verbose.DatabaseBytes)
+	}
+	if st.Verbose.Limits == nil {
+		t.Fatal("verbose status missing instance limits")
+	}
+	lim := st.Verbose.Limits
+	if lim.MaxConcurrentTurns != 2 || lim.RunningTurns != 1 || lim.MaxTotalTurns != 5 || lim.TotalTurns != 3 {
+		t.Fatalf("unexpected verbose limits: %+v", lim)
 	}
 	av, ok := st.Verbose.Agents["arch"]
 	if !ok {

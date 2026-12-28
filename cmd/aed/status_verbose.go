@@ -9,15 +9,45 @@ import (
 	"github.com/aed-runtime/aed/internal/daemon"
 )
 
+func formatLimitCap(limit int) string {
+	if limit <= 0 {
+		return "unlimited"
+	}
+	return strconv.Itoa(limit)
+}
+
+func formatRemainingLimit(limit, used int) string {
+	if limit <= 0 {
+		return "unlimited"
+	}
+	rem := limit - used
+	if rem < 0 {
+		rem = 0
+	}
+	return strconv.Itoa(rem)
+}
+
 func writeStatusVerbose(w io.Writer, st *daemon.StatusResult) {
 	fmt.Fprintln(w, "\nVerbose:")
 	var dbBytes int64
 	agents := map[string]daemon.AgentVerboseStatus{}
+	var limits daemon.InstanceLimitsStatus
 	if st.Verbose != nil {
 		dbBytes = st.Verbose.DatabaseBytes
 		agents = st.Verbose.Agents
+		if st.Verbose.Limits != nil {
+			limits = *st.Verbose.Limits
+		}
 	}
 	fmt.Fprintf(w, "  sqlite: bytes=%d\n", dbBytes)
+	fmt.Fprintf(w, "  limits: max_concurrent_turns=%s running_turns=%d remaining_concurrent_turns=%s max_total_turns=%s total_turns=%d remaining_total_turns=%s\n",
+		formatLimitCap(limits.MaxConcurrentTurns),
+		limits.RunningTurns,
+		formatRemainingLimit(limits.MaxConcurrentTurns, limits.RunningTurns),
+		formatLimitCap(limits.MaxTotalTurns),
+		limits.TotalTurns,
+		formatRemainingLimit(limits.MaxTotalTurns, limits.TotalTurns),
+	)
 
 	now := time.Now().UnixMilli()
 	for _, ag := range st.Agents {

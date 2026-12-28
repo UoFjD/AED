@@ -40,7 +40,15 @@ type StatusResult struct {
 
 type VerboseStatus struct {
 	DatabaseBytes int64                         `json:"database_bytes"`
+	Limits        *InstanceLimitsStatus         `json:"limits,omitempty"`
 	Agents        map[string]AgentVerboseStatus `json:"agents"`
+}
+
+type InstanceLimitsStatus struct {
+	MaxConcurrentTurns int `json:"max_concurrent_turns"`
+	RunningTurns       int `json:"running_turns"`
+	MaxTotalTurns      int `json:"max_total_turns"`
+	TotalTurns         int `json:"total_turns"`
 }
 
 type AgentVerboseStatus struct {
@@ -441,7 +449,19 @@ func (d *Daemon) rpcStatus(ctx context.Context, verbose bool) (*StatusResult, er
 	if !verbose {
 		return res, nil
 	}
-	vs := &VerboseStatus{Agents: make(map[string]AgentVerboseStatus, len(agents))}
+	totalTurns, runningTurns, err := d.store.CountTurns(ctx)
+	if err != nil {
+		return nil, err
+	}
+	vs := &VerboseStatus{
+		Limits: &InstanceLimitsStatus{
+			MaxConcurrentTurns: d.cfg.Instance.MaxConcurrentTurns,
+			RunningTurns:       runningTurns,
+			MaxTotalTurns:      d.cfg.Instance.MaxTotalTurns,
+			TotalTurns:         totalTurns,
+		},
+		Agents: make(map[string]AgentVerboseStatus, len(agents)),
+	}
 	if info, err := os.Stat(d.paths.StateDB); err == nil {
 		vs.DatabaseBytes = info.Size()
 	}

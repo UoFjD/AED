@@ -10,6 +10,85 @@ import (
 	"github.com/aed-runtime/aed/internal/store"
 )
 
+func TestWriteStatusVerboseReportsInstanceLimits(t *testing.T) {
+	base := &daemon.StatusResult{
+		Instance: "demo",
+		Verbose: &daemon.VerboseStatus{
+			DatabaseBytes: 1,
+			Limits: &daemon.InstanceLimitsStatus{
+				MaxConcurrentTurns: 2,
+				RunningTurns:       1,
+				MaxTotalTurns:      5,
+				TotalTurns:         3,
+			},
+			Agents: map[string]daemon.AgentVerboseStatus{},
+		},
+	}
+	var buf bytes.Buffer
+	writeStatusVerbose(&buf, base)
+	out := buf.String()
+	for _, want := range []string{
+		"max_concurrent_turns=2",
+		"running_turns=1",
+		"remaining_concurrent_turns=1",
+		"max_total_turns=5",
+		"total_turns=3",
+		"remaining_total_turns=2",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("verbose limits missing %q:\n%s", want, out)
+		}
+	}
+
+	unlimited := &daemon.StatusResult{
+		Verbose: &daemon.VerboseStatus{
+			Limits: &daemon.InstanceLimitsStatus{
+				MaxConcurrentTurns: 0,
+				RunningTurns:       0,
+				MaxTotalTurns:      0,
+				TotalTurns:         4,
+			},
+		},
+	}
+	buf.Reset()
+	writeStatusVerbose(&buf, unlimited)
+	out = buf.String()
+	for _, want := range []string{
+		"max_concurrent_turns=unlimited",
+		"running_turns=0",
+		"remaining_concurrent_turns=unlimited",
+		"max_total_turns=unlimited",
+		"total_turns=4",
+		"remaining_total_turns=unlimited",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("unlimited verbose limits missing %q:\n%s", want, out)
+		}
+	}
+
+	exhausted := &daemon.StatusResult{
+		Verbose: &daemon.VerboseStatus{
+			Limits: &daemon.InstanceLimitsStatus{
+				MaxConcurrentTurns: 1,
+				RunningTurns:       1,
+				MaxTotalTurns:      3,
+				TotalTurns:         3,
+			},
+		},
+	}
+	buf.Reset()
+	writeStatusVerbose(&buf, exhausted)
+	out = buf.String()
+	for _, want := range []string{
+		"remaining_concurrent_turns=0",
+		"remaining_total_turns=0",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("exhausted verbose limits missing %q:\n%s", want, out)
+		}
+	}
+}
+
 func TestWriteStatusVerboseExplainsWakeAndHidesSecrets(t *testing.T) {
 	deadline := int64(4102444800000)
 	since := int64(1)
