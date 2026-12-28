@@ -422,8 +422,11 @@ func (s *Store) ListAllEventsSince(ctx context.Context, sinceSeq int64) ([]Event
 }
 
 func listAllEventsSince(ctx context.Context, q queryer, sinceSeq int64) ([]Event, error) {
-	rows, err := q.QueryContext(ctx,
-		`SELECT `+eventCols+` FROM events WHERE seq > ? ORDER BY seq ASC`, sinceSeq)
+	return queryEvents(ctx, q, `SELECT `+eventCols+` FROM events WHERE seq > ? ORDER BY seq ASC`, sinceSeq)
+}
+
+func queryEvents(ctx context.Context, q queryer, query string, args ...any) ([]Event, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

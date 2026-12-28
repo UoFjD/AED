@@ -128,7 +128,14 @@ func (s *Store) ReadWakeScan(ctx context.Context, id string, since int64) (Watch
 	if err != nil {
 		return w, nil, nil, err
 	}
-	events, err := listAllEventsSince(ctx, tx, since)
+	var events []Event
+	if w.MaskNonIRQ {
+		events, err = queryEvents(ctx, tx,
+			`SELECT `+eventCols+` FROM events WHERE seq > ? AND (topic = 'irq/critical' OR topic GLOB 'irq/critical/*') ORDER BY seq ASC`,
+			since)
+	} else {
+		events, err = listAllEventsSince(ctx, tx, since)
+	}
 	if err != nil || len(events) == 0 {
 		return w, nil, nil, err
 	}
