@@ -388,7 +388,7 @@ func (s *Store) ListEventsSince(ctx context.Context, topicFilter string, sinceSe
 		if err != nil {
 			return nil, err
 		}
-		if topicFilter == "" || topicFilter == "#" || config.TopicMatch(topicFilter, ev.Topic) {
+		if topicFilter == "" || config.TopicMatch(topicFilter, ev.Topic) {
 			out = append(out, ev)
 			if len(out) >= limit {
 				break

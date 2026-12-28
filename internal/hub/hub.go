@@ -498,7 +498,7 @@ func (h *Hub) notify(ev store.Event) {
 	h.mu.RLock()
 	cbs := append([]func(store.Event){}, h.callbacks...)
 	for _, s := range h.subs {
-		if s.filter == "" || s.filter == "#" || config.TopicMatch(s.filter, ev.Topic) {
+		if s.filter == "" || config.TopicMatch(s.filter, ev.Topic) {
 			select {
 			case s.ch <- ev:
 			default:
