@@ -151,49 +151,36 @@ func (c *Client) SubFrom(ctx context.Context, filter string, sinceSeq *int64) (*
 	}
 	events := make(chan store.Event)
 	done := make(chan SubEnd, 1)
-	stop := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = sc.Close()
-		case <-stop:
-		}
-	}()
+	stop := context.AfterFunc(ctx, func() { _ = sc.Close() })
 	go func() {
 		cursor := ack.Cursor
 		var endErr error
 		defer func() {
 			_ = sc.Close()
 			close(events)
-			close(stop)
+			stop()
 			done <- SubEnd{Cursor: cursor, Err: endErr}
 		}()
 		for sc.sc.Scan() {
-			line := sc.sc.Bytes()
-			var ctrl struct {
-				Type   string `json:"type"`
-				Error  string `json:"error"`
-				Cursor *int64 `json:"cursor"`
+			var frame struct {
+				store.Event
+				Error string `json:"error"`
 			}
-			if err := json.Unmarshal(line, &ctrl); err == nil && ctrl.Type != "" {
-				if ctrl.Cursor != nil {
-					cursor = *ctrl.Cursor
-				}
-				if ctrl.Type == "error" {
-					if ctrl.Error == "" {
-						ctrl.Error = "sub stream error"
-					}
-					endErr = fmt.Errorf("%s", ctrl.Error)
-				}
+			if err := json.Unmarshal(sc.sc.Bytes(), &frame); err != nil {
+				endErr = err
 				return
 			}
-			var ev store.Event
-			if err := json.Unmarshal(line, &ev); err != nil || ev.Seq <= 0 {
-				continue
+			if frame.Error != "" {
+				endErr = fmt.Errorf("sub: %s", frame.Error)
+				return
+			}
+			if frame.Seq <= cursor {
+				endErr = fmt.Errorf("invalid subscription sequence %d after %d", frame.Seq, cursor)
+				return
 			}
 			select {
-			case events <- ev:
-				cursor = ev.Seq
+			case events <- frame.Event:
+				cursor = frame.Seq
 			case <-ctx.Done():
 				endErr = ctx.Err()
 				return

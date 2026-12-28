@@ -3,7 +3,6 @@ package daemon_test
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -281,25 +280,28 @@ func TestSubStreamReportsCursorOnEOFAndError(t *testing.T) {
 		if end.Cursor != 7 {
 			t.Fatalf("error cursor=%d, want 7", end.Cursor)
 		}
-		if end.Err == nil || !strings.Contains(end.Err.Error(), "db failed") || errorsIsEOF(end.Err) {
+		if end.Err == nil || !strings.Contains(end.Err.Error(), "db failed") || end.Err == io.EOF {
 			t.Fatalf("error end.Err=%v, want db failed", end.Err)
 		}
 	})
-}
-
-func errorsIsEOF(err error) bool {
-	return err == io.EOF || strings.Contains(err.Error(), "EOF") || strings.Contains(err.Error(), "connection closed")
-}
-
-// Guard that fake event JSON used above decodes as store.Event and that error
-// frames are distinguished by their explicit type field.
-func TestSubFramesDistinguishable(t *testing.T) {
-	var ev store.Event
-	if err := json.Unmarshal([]byte(`{"seq":1,"topic":"bus/x","sender":"s","payload_json":"{}"}`), &ev); err != nil || ev.Seq != 1 {
-		t.Fatalf("event decode failed: %+v %v", ev, err)
-	}
-	var frame map[string]any
-	if err := json.Unmarshal([]byte(`{"type":"error","error":"boom","cursor":1}`), &frame); err != nil || frame["type"] != "error" {
-		t.Fatalf("frame decode failed: %+v %v", frame, err)
-	}
+	t.Run("Malformed", func(t *testing.T) {
+		sock := startFake(t, func(conn net.Conn) {
+			writeAck(bufio.NewScanner(conn), conn)
+			_, _ = conn.Write([]byte("{\"seq\":3}\ninvalid\n{\"seq\":5}\n"))
+		})
+		cl, err := daemon.Dial(sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cl.Close()
+		stream, err := cl.SubFrom(t.Context(), "#", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range stream.Events {
+		}
+		if end := <-stream.Done; end.Err == nil || end.Cursor != 3 {
+			t.Fatalf("bad frame must stop at last delivered event: %+v", end)
+		}
+	})
 }

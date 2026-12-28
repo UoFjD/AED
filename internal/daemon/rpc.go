@@ -117,7 +117,11 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 			if p.Filter == "" {
 				p.Filter = "#"
 			}
-			d.serveSub(ctx, p.Filter, p.SinceSeq, writeLine)
+			subCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			// This connection is now one-way. Detect an idle reader disconnect.
+			go func() { sc.Scan(); cancel() }()
+			d.serveSub(subCtx, p.Filter, p.SinceSeq, writeLine)
 			return
 
 		case "master.get":
