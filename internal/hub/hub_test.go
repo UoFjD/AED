@@ -137,7 +137,7 @@ func (c *testMQTTClient) publish(t *testing.T, topic string, payload []byte) {
 
 func (c *testMQTTClient) close() { _ = c.conn.Close() }
 
-func newTestHub(t *testing.T, tcpListen string) (*hub.Hub, *store.Store, config.Paths) {
+func newTestHub(t testing.TB, tcpListen string) (*hub.Hub, *store.Store, config.Paths) {
 	t.Helper()
 	ws := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())

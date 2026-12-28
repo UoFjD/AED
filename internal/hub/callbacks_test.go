@@ -70,51 +70,12 @@ func TestHubIngressCallbackSeesCommittedEventWithoutHoldingMutex(t *testing.T) {
 	}
 }
 
-func newBenchHub(b *testing.B) (*hub.Hub, *store.Store, *config.Config) {
-	b.Helper()
-	ws := b.TempDir()
-	b.Setenv("XDG_RUNTIME_DIR", b.TempDir())
-	paths, err := config.ResolvePaths(ws)
-	if err != nil {
-		b.Fatal(err)
-	}
-	st, err := store.Open(paths.StateDB)
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(func() { _ = st.Close() })
-	cfg := &config.Config{
-		Instance: config.InstanceConfig{
-			Name:            "bench-inst",
-			WorkspaceAbs:    ws,
-			InitialMaster:   "arch",
-			MaxGroundingTTL: 8,
-		},
-		MQTT: config.MQTTConfig{
-			UnixSocket:          true,
-			GroundingPrincipals: []string{"ext:*"},
-		},
-	}
-	if _, err := st.ForceSetMaster(context.Background(), "arch"); err != nil {
-		b.Fatal(err)
-	}
-	hb, err := hub.New(cfg, st, paths)
-	if err != nil {
-		b.Fatalf("hub.New: %v", err)
-	}
-	if err := hb.Start(context.Background()); err != nil {
-		b.Fatalf("hub.Start: %v", err)
-	}
-	b.Cleanup(func() { _ = hb.Close() })
-	return hb, st, cfg
-}
-
 func BenchmarkHubIngressSaturatedSubscriber(b *testing.B) {
-	hb, st, cfg := newBenchHub(b)
+	hb, st, _ := newTestHub(b, "")
 	ctx := context.Background()
 
 	// Exercise the real reconcile trigger callback, which is nonblocking.
-	reconcile.New(cfg, st, hb, nil, nil)
+	reconcile.New(&config.Config{}, st, hb, nil, nil)
 
 	sub, cancel := hb.SubscribeEvents("bus/bench/#")
 	defer cancel()
