@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aed-runtime/aed/internal/config"
 	"github.com/aed-runtime/aed/internal/daemon"
 )
 
@@ -54,47 +53,41 @@ max_turns = %d
 	}
 }
 
-func startReloadDaemon(t *testing.T, cfgPath string) (*daemon.Client, *daemon.Daemon, func()) {
+func startReloadDaemon(t *testing.T, cfgPath string) *daemon.Client {
 	t.Helper()
 	d, err := daemon.New(cfgPath, "aed")
 	if err != nil {
-		t.Fatalf("daemon.New: %v", err)
+		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- d.Run(ctx) }()
-
-	paths, err := config.ResolvePaths(filepath.Dir(cfgPath))
-	if err != nil {
-		cancel()
-		t.Fatalf("ResolvePaths: %v", err)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if daemon.IsRunning(paths) {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if !daemon.IsRunning(paths) {
-		cancel()
-		t.Fatalf("daemon did not become ready")
-	}
-	cl, err := daemon.Dial(paths.RunSock)
-	if err != nil {
-		cancel()
-		t.Fatalf("Dial: %v", err)
-	}
-	cleanup := func() {
-		_ = cl.Close()
+	t.Cleanup(func() {
 		cancel()
 		select {
-		case <-done:
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
 		case <-time.After(5 * time.Second):
-			t.Fatalf("daemon did not stop")
+			t.Error("daemon did not stop")
+		}
+	})
+	timeout := time.After(5 * time.Second)
+	for {
+		if cl, err := daemon.Dial(d.Paths().RunSock); err == nil {
+			t.Cleanup(func() { _ = cl.Close() })
+			return cl
+		}
+		select {
+		case err := <-done:
+			close(done)
+			t.Fatalf("daemon exited before ready: %v", err)
+		case <-timeout:
+			t.Fatal("daemon did not become ready")
+		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	return cl, d, cleanup
 }
 
 func agentCapsByID(t *testing.T, cl *daemon.Client) map[string]int {
@@ -116,8 +109,7 @@ func TestUpReloadStaticTurnLimitsIdempotentAndSorted(t *testing.T) {
 	cfgPath := filepath.Join(ws, "aed.toml")
 	writeReloadConfig(t, cfgPath, "model-a", "delegate", 10, 20, false)
 
-	cl, _, cleanup := startReloadDaemon(t, cfgPath)
-	defer cleanup()
+	cl := startReloadDaemon(t, cfgPath)
 
 	res, err := cl.Reload(context.Background(), cfgPath)
 	if err != nil {
@@ -166,8 +158,7 @@ func TestUpReloadRejectsUnsupportedMixedChangeWithoutPartialApply(t *testing.T) 
 	cfgPath := filepath.Join(ws, "aed.toml")
 	writeReloadConfig(t, cfgPath, "model-a", "delegate", 10, 20, false)
 
-	cl, _, cleanup := startReloadDaemon(t, cfgPath)
-	defer cleanup()
+	cl := startReloadDaemon(t, cfgPath)
 
 	cases := []struct {
 		name       string

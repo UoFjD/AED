@@ -43,16 +43,15 @@ func (l *InstanceLock) Release() error {
 }
 
 func IsRunning(paths config.Paths) bool {
-	held, err := InstanceLockHeld(paths.LockFile)
-	if err != nil || !held {
-		return false
-	}
+	// An instance still starting may have just created the lock file. Avoid
+	// competing for its flock until the control listener is reachable.
 	conn, err := net.DialTimeout("unix", paths.RunSock, 500*time.Millisecond)
 	if err != nil {
 		return false
 	}
 	_ = conn.Close()
-	return true
+	held, err := InstanceLockHeld(paths.LockFile)
+	return err == nil && held
 }
 
 // InstanceLockHeld checks ownership independently of control socket readiness.
