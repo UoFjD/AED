@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -14,15 +16,27 @@ import (
 	"github.com/aed-runtime/aed/internal/store"
 )
 
+// ReportTranscriptFailure writes a content-free operator diagnostic to stderr
+// (captured in daemon.log by the daemon launcher).
+func ReportTranscriptFailure(w io.Writer, agentID string, turnID int64, err error) {
+	if w == nil {
+		w = os.Stderr
+	}
+	msg := strings.ReplaceAll(err.Error(), "\r", " ")
+	msg = strings.ReplaceAll(msg, "\n", " ")
+	_, _ = fmt.Fprintf(w, "aed: transcript persistence failed: agent=%s turn=%d error=%s\n", agentID, turnID, msg)
+}
+
 type TurnInput struct {
-	TurnID       int64
-	AgentID      string
-	TurnNumber   int
-	StartSeq     int64
-	TriggerSeqs  []int64
-	InheritedTTL int
-	Prompt       string
-	OnUpdate     func(any)
+	TurnID            int64
+	AgentID           string
+	TurnNumber        int
+	StartSeq          int64
+	TriggerSeqs       []int64
+	InheritedTTL      int
+	Prompt            string
+	OnUpdate          func(any)
+	OnTranscriptError func(error)
 }
 
 type TurnOutput struct {
@@ -1023,21 +1037,34 @@ func (r *Reconciler) runCommittedTurn(
 		NeedsOrientation: recoveryPrev > 0,
 	})
 
-	_, _ = r.store.AppendTranscript(ctx, store.TranscriptItem{
+	var transcriptOnce sync.Once
+	reportTranscriptErr := func(err error) {
+		if err == nil {
+			return
+		}
+		transcriptOnce.Do(func() {
+			ReportTranscriptFailure(nil, ag.ID, turn.ID, err)
+		})
+	}
+	if _, err := r.store.AppendTranscript(ctx, store.TranscriptItem{
 		TurnID:      turn.ID,
 		AgentID:     ag.ID,
 		ItemSeq:     0,
 		Kind:        "kernel_frame",
 		ContentText: prompt,
-	})
+	}); err != nil {
+		reportTranscriptErr(err)
+	}
 	if humanPromptText != "" {
-		_, _ = r.store.AppendTranscript(ctx, store.TranscriptItem{
+		if _, err := r.store.AppendTranscript(ctx, store.TranscriptItem{
 			TurnID:      turn.ID,
 			AgentID:     ag.ID,
 			ItemSeq:     1,
 			Kind:        "user_text",
 			ContentText: humanPromptText,
-		})
+		}); err != nil {
+			reportTranscriptErr(err)
+		}
 	}
 
 	r.wg.Add(1)
@@ -1049,14 +1076,15 @@ func (r *Reconciler) runCommittedTurn(
 		var runErr error
 		if r.runner != nil {
 			out, runErr = r.runner.RunTurn(turnCtx, TurnInput{
-				TurnID:       turn.ID,
-				AgentID:      ag.ID,
-				TurnNumber:   turnNumber,
-				StartSeq:     seqNow,
-				TriggerSeqs:  turn.TriggerSeqs,
-				InheritedTTL: turn.InheritedTTL,
-				Prompt:       prompt,
-				OnUpdate:     onUpdate,
+				TurnID:            turn.ID,
+				AgentID:           ag.ID,
+				TurnNumber:        turnNumber,
+				StartSeq:          seqNow,
+				TriggerSeqs:       turn.TriggerSeqs,
+				InheritedTTL:      turn.InheritedTTL,
+				Prompt:            prompt,
+				OnUpdate:          onUpdate,
+				OnTranscriptError: reportTranscriptErr,
 			})
 		} else {
 			out = &TurnOutput{StopReason: "end_turn"}

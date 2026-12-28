@@ -3,6 +3,7 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/aed-runtime/aed/internal/reconcile"
 	"github.com/aed-runtime/aed/internal/store"
 )
 
@@ -89,12 +91,15 @@ type turnRecorder struct {
 	host         string
 	worktreePath string
 
-	mu          sync.Mutex
-	itemSeq     atomic.Int32
-	textBuf     strings.Builder
-	thoughtBuf  strings.Builder
-	tools       map[string]*toolCallState
-	seenTouches map[string]bool
+	diagWriter        io.Writer
+	onTranscriptError func(error)
+	transcriptWarned  bool
+	mu                sync.Mutex
+	itemSeq           atomic.Int32
+	textBuf           strings.Builder
+	thoughtBuf        strings.Builder
+	tools             map[string]*toolCallState
+	seenTouches       map[string]bool
 }
 
 func newTurnRecorder(st *store.Store, turnID int64, agentID, host, worktreePath string) *turnRecorder {
@@ -115,6 +120,20 @@ func (r *turnRecorder) AgentText() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.textBuf.String()
+}
+
+func (r *turnRecorder) appendTranscriptLocked(ctx context.Context, item store.TranscriptItem) {
+	if _, err := r.store.AppendTranscript(ctx, item); err != nil {
+		if r.transcriptWarned {
+			return
+		}
+		r.transcriptWarned = true
+		if r.onTranscriptError != nil {
+			r.onTranscriptError(err)
+			return
+		}
+		reconcile.ReportTranscriptFailure(r.diagWriter, r.agentID, r.turnID, err)
+	}
 }
 
 func (r *turnRecorder) RecordTouch(path, op string) {
@@ -140,7 +159,7 @@ func (r *turnRecorder) flushThoughtLocked() {
 	txt := r.thoughtBuf.String()
 	r.thoughtBuf.Reset()
 	seq := int(r.itemSeq.Add(1))
-	_, _ = r.store.AppendTranscript(context.Background(), store.TranscriptItem{
+	r.appendTranscriptLocked(context.Background(), store.TranscriptItem{
 		TurnID:      r.turnID,
 		AgentID:     r.agentID,
 		ItemSeq:     seq,
@@ -155,7 +174,7 @@ func (r *turnRecorder) Flush() {
 	r.flushThoughtLocked()
 	if r.textBuf.Len() > 0 {
 		seq := int(r.itemSeq.Add(1))
-		_, _ = r.store.AppendTranscript(context.Background(), store.TranscriptItem{
+		r.appendTranscriptLocked(context.Background(), store.TranscriptItem{
 			TurnID:      r.turnID,
 			AgentID:     r.agentID,
 			ItemSeq:     seq,
@@ -201,7 +220,7 @@ func (r *turnRecorder) HandleUpdate(raw json.RawMessage) {
 	case "plan":
 		r.flushThoughtLocked()
 		seq := int(r.itemSeq.Add(1))
-		_, _ = r.store.AppendTranscript(context.Background(), store.TranscriptItem{
+		r.appendTranscriptLocked(context.Background(), store.TranscriptItem{
 			TurnID:      r.turnID,
 			AgentID:     r.agentID,
 			ItemSeq:     seq,
@@ -282,7 +301,7 @@ func (r *turnRecorder) handleToolUpdateLocked(updateKind string, u map[string]an
 		st.emittedCall = true
 		callBody := formatToolCallText(resolvedName, st.rawInput)
 		seq := int(r.itemSeq.Add(1))
-		_, _ = r.store.AppendTranscript(context.Background(), store.TranscriptItem{
+		r.appendTranscriptLocked(context.Background(), store.TranscriptItem{
 			TurnID:      r.turnID,
 			AgentID:     r.agentID,
 			ItemSeq:     seq,
@@ -306,7 +325,7 @@ func (r *turnRecorder) handleToolUpdateLocked(updateKind string, u map[string]an
 			}
 		}
 		seq := int(r.itemSeq.Add(1))
-		_, _ = r.store.AppendTranscript(context.Background(), store.TranscriptItem{
+		r.appendTranscriptLocked(context.Background(), store.TranscriptItem{
 			TurnID:      r.turnID,
 			AgentID:     r.agentID,
 			ItemSeq:     seq,

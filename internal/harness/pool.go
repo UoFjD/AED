@@ -573,6 +573,7 @@ func (p *Pool) RunTurn(ctx context.Context, in reconcile.TurnInput) (*reconcile.
 		agHost = ac.Host
 	}
 	rec := newTurnRecorder(p.store, in.TurnID, in.AgentID, agHost, proc.worktreePath)
+	rec.onTranscriptError = in.OnTranscriptError
 
 	proc.client.setUpdateHandler(func(raw json.RawMessage) {
 		if in.OnUpdate != nil {
