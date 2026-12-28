@@ -38,15 +38,9 @@ func Open(dbPath string) (*Store, error) {
 		_ = wdb.Close()
 		return nil, fmt.Errorf("migrate subscriptions: %w", err)
 	}
-	// Idempotent column migrations for databases created before P0-3 transactional turns
-	for _, stmt := range []string{
-		`ALTER TABLE turns ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'`,
-		`ALTER TABLE turns ADD COLUMN wake_type TEXT`,
-		`ALTER TABLE turns ADD COLUMN wait_id TEXT`,
-		`ALTER TABLE turns ADD COLUMN human_prompt TEXT`,
-		`ALTER TABLE waits ADD COLUMN armed_ttl INTEGER NOT NULL DEFAULT 0`,
-	} {
-		_, _ = wdb.Exec(stmt)
+	if err := migrateTurnWaitColumns(wdb); err != nil {
+		_ = wdb.Close()
+		return nil, fmt.Errorf("migrate turns and waits: %w", err)
 	}
 
 	readDSN := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=query_only(ON)&_pragma=foreign_keys(ON)", dbPath)
@@ -59,6 +53,41 @@ func Open(dbPath string) (*Store, error) {
 	rdb.SetMaxIdleConns(4)
 
 	return &Store{wdb: wdb, rdb: rdb}, nil
+}
+
+// migrateTurnWaitColumns adds P0-3 turn and wait columns to legacy databases.
+// Missing-column checks make shutdown/restart and partially migrated databases
+// safe, and any failure rolls back columns added earlier in the transaction.
+func migrateTurnWaitColumns(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, m := range []struct {
+		table, column, alter string
+	}{
+		{"turns", "status", `ALTER TABLE turns ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'`},
+		{"turns", "wake_type", `ALTER TABLE turns ADD COLUMN wake_type TEXT`},
+		{"turns", "wait_id", `ALTER TABLE turns ADD COLUMN wait_id TEXT`},
+		{"turns", "human_prompt", `ALTER TABLE turns ADD COLUMN human_prompt TEXT`},
+		{"waits", "armed_ttl", `ALTER TABLE waits ADD COLUMN armed_ttl INTEGER NOT NULL DEFAULT 0`},
+	} {
+		var present bool
+		if err = tx.QueryRow(
+			`SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)`,
+			m.table, m.column,
+		).Scan(&present); err != nil {
+			return fmt.Errorf("inspect %s.%s: %w", m.table, m.column, err)
+		}
+		if present {
+			continue
+		}
+		if _, err = tx.Exec(m.alter); err != nil {
+			return fmt.Errorf("add %s.%s: %w", m.table, m.column, err)
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) Close() error {
