@@ -244,6 +244,9 @@ func (s *Server) Serve(ctx context.Context) error {
 		}
 	}
 
+	// Stdin EOF shuts down the frontend: cancel in-flight prompt RPCs before
+	// waiting so queued prompts cannot block shutdown indefinitely.
+	cancel()
 	s.promptWG.Wait()
 	return sc.Err()
 }
@@ -292,11 +295,13 @@ func (s *Server) handlePrompt(ctx context.Context, reqID json.RawMessage, text s
 		})
 	})
 	if err != nil {
-		_ = s.send(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      reqID,
-			"error":   &rpcErr{Code: -32000, Message: err.Error()},
-		})
+		if ctx.Err() == nil {
+			_ = s.send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      reqID,
+				"error":   &rpcErr{Code: -32000, Message: err.Error()},
+			})
+		}
 		return
 	}
 
@@ -312,13 +317,15 @@ func (s *Server) handlePrompt(ctx context.Context, reqID json.RawMessage, text s
 	if out != nil && out.StopReason != "" {
 		stopReason = out.StopReason
 	}
-	_ = s.send(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      reqID,
-		"result": map[string]any{
-			"stopReason": stopReason,
-		},
-	})
+	if ctx.Err() == nil {
+		_ = s.send(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      reqID,
+			"result": map[string]any{
+				"stopReason": stopReason,
+			},
+		})
+	}
 }
 
 func (s *Server) watchPermissions(ctx context.Context, ch <-chan harness.PermissionRequest) {

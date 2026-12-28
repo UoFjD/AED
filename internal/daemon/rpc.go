@@ -315,7 +315,12 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
 				continue
 			}
-			out, err := d.rec.QueueHumanPrompt(ctx, p.Text, func(upd any) {
+			promptCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			// This connection is now the dedicated prompt stream. Detect peer EOF
+			// so disconnect cancels only this queued RPC, never the active turn.
+			go func() { sc.Scan(); cancel() }()
+			out, err := d.rec.QueueHumanPrompt(promptCtx, p.Text, func(upd any) {
 				_ = writeLine(map[string]any{"type": "update", "data": upd})
 			})
 			if err != nil {
@@ -323,6 +328,7 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 			} else {
 				_ = writeLine(map[string]any{"type": "done", "output": out})
 			}
+			return
 
 		case "acp.cancel":
 			if err := d.rec.CancelMasterTurn(ctx); err != nil {

@@ -285,10 +285,8 @@ func (c *Client) ACPPrompt(ctx context.Context, text string, onUpdate func(json.
 		return nil, err
 	}
 	defer sc.Close()
-	go func() {
-		<-ctx.Done()
-		_ = sc.Close()
-	}()
+	stop := context.AfterFunc(ctx, func() { _ = sc.Close() })
+	defer stop()
 
 	pRaw, _ := json.Marshal(map[string]string{"text": text})
 	line, _ := json.Marshal(rpcReq{Method: "acp.prompt", Params: pRaw})
