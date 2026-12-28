@@ -20,6 +20,9 @@ import (
 	"github.com/aed-runtime/aed/internal/store"
 )
 
+// InitTimeout covers ACP negotiation and session setup after process launch.
+const InitTimeout = 30 * time.Second
+
 type agentProc struct {
 	agentID      string
 	client       *acpClient
@@ -280,7 +283,7 @@ func (p *Pool) bootProcess(
 		return false, err
 	}
 
-	initCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	initCtx, cancel := context.WithTimeout(ctx, InitTimeout)
 	defer cancel()
 	caps, err := cl.initialize(initCtx)
 	if err != nil {

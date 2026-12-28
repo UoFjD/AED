@@ -21,6 +21,7 @@ import (
 	"github.com/aed-runtime/aed/internal/acpserver"
 	"github.com/aed-runtime/aed/internal/config"
 	"github.com/aed-runtime/aed/internal/daemon"
+	"github.com/aed-runtime/aed/internal/harness"
 )
 
 func main() {
@@ -139,7 +140,8 @@ func ensureRunning(cfgPath string, paths config.Paths) (bool, error) {
 	}
 	_ = cmd.Process.Release()
 
-	deadline := time.Now().Add(30 * time.Second)
+	// Allow a timed-out adapter to close and the daemon to expose its fault.
+	deadline := time.Now().Add(harness.InitTimeout + 5*time.Second)
 	for time.Now().Before(deadline) {
 		if daemon.IsRunning(paths) {
 			return true, nil
