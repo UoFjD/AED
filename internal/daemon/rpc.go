@@ -40,6 +40,7 @@ type StatusResult struct {
 
 type VerboseStatus struct {
 	DatabaseBytes int64                         `json:"database_bytes"`
+	WALBytes      int64                         `json:"wal_bytes"`
 	Limits        *InstanceLimitsStatus         `json:"limits,omitempty"`
 	Agents        map[string]AgentVerboseStatus `json:"agents"`
 }
@@ -473,6 +474,9 @@ func (d *Daemon) rpcStatus(ctx context.Context, verbose bool) (*StatusResult, er
 	}
 	if info, err := os.Stat(d.paths.StateDB); err == nil {
 		vs.DatabaseBytes = info.Size()
+	}
+	if info, err := os.Stat(d.paths.StateDB + "-wal"); err == nil {
+		vs.WALBytes = info.Size()
 	}
 	for _, ag := range agents {
 		av := AgentVerboseStatus{

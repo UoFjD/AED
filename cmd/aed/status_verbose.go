@@ -18,17 +18,18 @@ func formatRemainingLimit(limit, used int) string {
 
 func writeStatusVerbose(w io.Writer, st *daemon.StatusResult) {
 	fmt.Fprintln(w, "\nVerbose:")
-	var dbBytes int64
+	var dbBytes, walBytes int64
 	agents := map[string]daemon.AgentVerboseStatus{}
 	var limits daemon.InstanceLimitsStatus
 	if st.Verbose != nil {
 		dbBytes = st.Verbose.DatabaseBytes
+		walBytes = st.Verbose.WALBytes
 		agents = st.Verbose.Agents
 		if st.Verbose.Limits != nil {
 			limits = *st.Verbose.Limits
 		}
 	}
-	fmt.Fprintf(w, "  sqlite: bytes=%d\n", dbBytes)
+	fmt.Fprintf(w, "  sqlite: bytes=%d wal_bytes=%d\n", dbBytes, walBytes)
 	fmt.Fprintf(w, "  limits: max_concurrent_turns=%s running_turns=%d remaining_concurrent_turns=%s max_total_turns=%s total_turns=%d remaining_total_turns=%s\n",
 		formatRemainingLimit(limits.MaxConcurrentTurns, 0),
 		limits.RunningTurns,

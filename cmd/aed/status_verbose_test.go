@@ -113,7 +113,7 @@ func TestWriteStatusVerboseExplainsWakeAndHidesSecrets(t *testing.T) {
 			},
 		},
 		Verbose: &daemon.VerboseStatus{
-			DatabaseBytes: 12345,
+			DatabaseBytes: 12345, WALBytes: 4096,
 			Agents: map[string]daemon.AgentVerboseStatus{
 				"masked": {
 					ReportedModel:  "unknown",
@@ -142,7 +142,7 @@ func TestWriteStatusVerboseExplainsWakeAndHidesSecrets(t *testing.T) {
 	writeStatusVerbose(&buf, st)
 	out := buf.String()
 	for _, want := range []string{
-		"sqlite: bytes=12345",
+		"sqlite: bytes=12345 wal_bytes=4096",
 		"masked",
 		"mask_non_irq=true",
 		"wake_eval_seq=3",
