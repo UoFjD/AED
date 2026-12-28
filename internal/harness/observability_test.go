@@ -147,6 +147,66 @@ func TestTurnRecorderExtractsNestedACPContentAndExitCodes(t *testing.T) {
 	}
 }
 
+func TestTurnRecorderRawOutputOnlyToolResults(t *testing.T) {
+	st, turnID := newObsTestStore(t)
+	rec := newTurnRecorder(st, turnID, "w1", "local", t.TempDir())
+
+	// Codex-shaped pair: tool_call carries rawInput and _meta; the terminal
+	// tool_call_update has only toolCallId, status and a string rawOutput.
+	rec.HandleUpdate(json.RawMessage(`{"update":{"sessionUpdate":"tool_call","toolCallId":"codex1","title":"shell","kind":"execute","rawInput":{"command":"printf alpha-172"},"status":"in_progress","_meta":{"source":"codex"}}}`))
+	rec.HandleUpdate(json.RawMessage(`{"update":{"sessionUpdate":"tool_call_update","toolCallId":"codex1","status":"completed","rawOutput":"alpha-172"}}`))
+
+	// agy-shaped terminal tool_call: args fallback, rawOutput.output, no content.
+	rec.HandleUpdate(json.RawMessage(`{"update":{"sessionUpdate":"tool_call","toolCallId":"agy1","name":"run_command","title":"run_command","args":{"CommandLine":"printf beta-604"},"rawInput":{"CommandLine":"printf beta-604"},"status":"completed","kind":"execute","rawOutput":{"output":"beta-604"}}}`))
+
+	// Additional rawOutput-only map shape whose keys are outside output/text/error.
+	rec.HandleUpdate(json.RawMessage(`{"update":{"sessionUpdate":"tool_call","toolCallId":"oc1","name":"shell","title":"shell","kind":"execute","rawInput":{"command":"printf gamma-909"},"status":"in_progress"}}`))
+	rec.HandleUpdate(json.RawMessage(`{"update":{"sessionUpdate":"tool_call_update","toolCallId":"oc1","status":"completed","rawOutput":{"metadata":{"exit":0},"stdout":"gamma-909"}}}`))
+
+	rec.Flush()
+
+	ctx := context.Background()
+	items, err := st.GetTranscriptItems(ctx, turnID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls, results []store.TranscriptItem
+	for _, it := range items {
+		switch it.Kind {
+		case "tool_call":
+			calls = append(calls, it)
+		case "tool_result":
+			results = append(results, it)
+		}
+	}
+	if len(calls) != 3 || len(results) != 3 {
+		t.Fatalf("got %d calls and %d results, want 3 and 3; items=%+v", len(calls), len(results), items)
+	}
+
+	if calls[0].ToolName != "shell" || !strings.Contains(calls[0].ContentText, "printf alpha-172") {
+		t.Fatalf("codex tool_call lost input evidence: %+v", calls[0])
+	}
+	if !strings.Contains(calls[0].RawJSON, `"_meta"`) || !strings.Contains(calls[0].RawJSON, `"source":"codex"`) {
+		t.Fatalf("codex tool_call raw metadata not preserved: %q", calls[0].RawJSON)
+	}
+	if results[0].ToolName != "shell" || !strings.Contains(results[0].ContentText, "alpha-172") {
+		t.Fatalf("codex rawOutput-only result missing evidence: %+v", results[0])
+	}
+	if !strings.Contains(results[0].RawJSON, `"rawOutput":"alpha-172"`) {
+		t.Fatalf("codex result lost raw evidence: %q", results[0].RawJSON)
+	}
+
+	if results[1].ToolName != "run_command" || !strings.Contains(results[1].ContentText, "beta-604") {
+		t.Fatalf("agy rawOutput-only result missing evidence: %+v", results[1])
+	}
+	if !strings.Contains(results[2].ContentText, "gamma-909") {
+		t.Fatalf("map-shaped rawOutput-only result missing evidence in compact content: %+v", results[2])
+	}
+	if !strings.Contains(results[2].RawJSON, `"stdout":"gamma-909"`) {
+		t.Fatalf("map-shaped result lost raw evidence: %q", results[2].RawJSON)
+	}
+}
+
 func TestTurnRecorderCoalescesStreamingThoughts(t *testing.T) {
 	st, turnID := newObsTestStore(t)
 	rec := newTurnRecorder(st, turnID, "w1", "local", t.TempDir())

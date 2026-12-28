@@ -468,6 +468,7 @@ func extractToolOutputText(u map[string]any) string {
 	}
 
 	if rawOut := u["rawOutput"]; rawOut != nil {
+		_, rawOutIsString := rawOut.(string)
 		switch ro := rawOut.(type) {
 		case string:
 			if b.Len() == 0 && ro != "" {
@@ -482,6 +483,17 @@ func extractToolOutputText(u map[string]any) string {
 					appendText(outStr)
 				} else if txtStr, _ := ro["text"].(string); txtStr != "" {
 					appendText(txtStr)
+				}
+			}
+		}
+		if b.Len() == 0 && !rawOutIsString {
+			if fallback, err := json.Marshal(rawOut); err == nil {
+				s := string(fallback)
+				if s != "" && s != "{}" && s != "null" && s != "[]" {
+					if len(s) > 2000 {
+						s = s[:2000] + "..."
+					}
+					appendText(s)
 				}
 			}
 		}
