@@ -376,7 +376,7 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 			}
 			_ = json.Unmarshal(req.Params, &p)
 			if p.Cursor {
-				latest, e := d.store.LatestTurnID(ctx)
+				latest, e := d.store.SettledTurnID(ctx)
 				if e != nil {
 					_ = writeLine(rpcResp{Error: e.Error()})
 				} else {
@@ -401,11 +401,11 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 			}
 			promptCtx, cancel := streamContext()
 			defer cancel()
-			out, err := d.rec.QueueHumanPrompt(promptCtx, p.Text, func(upd any) {
-				_ = writeLine(map[string]any{"type": "update", "data": upd})
+			out, err := d.rec.QueueHumanPrompt(promptCtx, p.Text, func(id int64, upd any) {
+				_ = writeLine(map[string]any{"type": "update", "turn_id": id, "data": upd})
 			})
 			if err != nil {
-				_ = writeLine(map[string]any{"type": "error", "error": err.Error()})
+				_ = writeLine(map[string]any{"type": "error", "error": err.Error(), "output": out})
 			} else {
 				_ = writeLine(map[string]any{"type": "done", "output": out})
 			}
@@ -598,6 +598,8 @@ func (d *Daemon) rpcStatus(ctx context.Context, verbose bool) (*StatusResult, er
 }
 
 func (d *Daemon) buildMasterHistory(ctx context.Context, since int64, summary bool) ([]HistoryTurn, error) {
+	// This is a scan bound, not an acknowledgement. Keep unfinished master
+	// rows even in summaries so the reader can detect holes across pages.
 	// Bound this read before fetching pivots. Later pivots cannot affect these IDs.
 	end, err := d.store.LatestTurnID(ctx)
 	if err != nil || since >= end {

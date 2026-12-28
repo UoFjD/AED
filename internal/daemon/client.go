@@ -298,7 +298,7 @@ func (c *Client) ACPCancel(ctx context.Context) error {
 }
 
 // ACPPrompt opens a dedicated streaming connection to run.sock for a human prompt turn.
-func (c *Client) ACPPrompt(ctx context.Context, text string, onUpdate func(json.RawMessage)) (*reconcile.TurnOutput, error) {
+func (c *Client) ACPPrompt(ctx context.Context, text string, onUpdate func(int64, json.RawMessage)) (*reconcile.TurnOutput, error) {
 	sc, err := Dial(c.sockPath)
 	if err != nil {
 		return nil, err
@@ -315,6 +315,7 @@ func (c *Client) ACPPrompt(ctx context.Context, text string, onUpdate func(json.
 	for sc.sc.Scan() {
 		var frame struct {
 			Type   string                `json:"type"`
+			TurnID int64                 `json:"turn_id"`
 			Data   json.RawMessage       `json:"data"`
 			Output *reconcile.TurnOutput `json:"output"`
 			Error  string                `json:"error"`
@@ -325,12 +326,12 @@ func (c *Client) ACPPrompt(ctx context.Context, text string, onUpdate func(json.
 		switch frame.Type {
 		case "update":
 			if onUpdate != nil {
-				onUpdate(frame.Data)
+				onUpdate(frame.TurnID, frame.Data)
 			}
 		case "done":
 			return frame.Output, nil
 		case "error":
-			return nil, fmt.Errorf("%s", frame.Error)
+			return frame.Output, fmt.Errorf("%s", frame.Error)
 		}
 	}
 	if err := sc.sc.Err(); err != nil {

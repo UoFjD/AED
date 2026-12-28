@@ -269,10 +269,17 @@ func TestPermissionRoundTrip(t *testing.T) {
 				var req struct {
 					ID     string
 					Method string
-					Params struct{ ToolCall struct{ ToolCallID string } }
+					Params struct {
+						ToolCall struct{ ToolCallID string }
+						Options  []struct{ OptionID string }
+					}
 				}
 				if json.Unmarshal(c.sc.Bytes(), &req) != nil || req.Method != "session/request_permission" {
 					continue
+				}
+				opts := req.Params.Options
+				if len(opts) != 2 || opts[0].OptionID != "allow_once" || opts[1].OptionID != "reject_once" {
+					t.Errorf("unexpected choices: %v", opts)
 				}
 				ids[req.Params.ToolCall.ToolCallID] = req.ID
 			}

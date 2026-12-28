@@ -320,6 +320,14 @@ func (m *mockAgent) handlePrompt(prompt string) string {
 		})
 		return "end_turn"
 
+	case "history_gate":
+		if !strings.Contains(prompt, "bus/bg/hold") {
+			m.emitUpdate(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "echo:ok"}})
+			return "end_turn"
+		}
+		m.callHost("session/request_permission", map[string]any{"sessionId": m.sessionID, "toolCall": map[string]any{"toolCallId": "hold", "kind": "edit"}, "options": []map[string]any{{"optionId": "reject_once", "kind": "reject_once", "name": "Reject"}}})
+		m.emitUpdate(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "late-body"}})
+		return "end_turn"
 	case "block_once":
 		blocked := false
 		if *flagBlockMarker != "" {
@@ -343,7 +351,12 @@ func (m *mockAgent) handlePrompt(prompt string) string {
 		request := func(id, path string) rpcMsg {
 			resp, _ := m.callHost("session/request_permission", map[string]any{
 				"sessionId": m.sessionID, "toolCall": map[string]any{"toolCallId": id, "title": "edit " + id, "kind": "edit", "locations": []map[string]any{{"path": path}}},
-				"options": []map[string]any{{"optionId": "allow_once", "kind": "allow_once", "name": "Allow"}, {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"}},
+				"options": []map[string]any{
+					{"optionId": "always", "kind": "allow_always", "name": "Always"},
+					{"optionId": "allow_once", "kind": "allow_once", "name": "Allow"},
+					{"optionId": "other", "kind": "allow_once", "name": "Other"},
+					{"optionId": "reject_once", "kind": "reject_once", "name": "Reject"},
+				},
 			})
 			return resp
 		}

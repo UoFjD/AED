@@ -1765,6 +1765,16 @@ func (s *Store) queryTurns(ctx context.Context, q string, args ...any) ([]Turn, 
 	return out, rows.Err()
 }
 
+// SettledTurnID is a safe starting point for attach. A later ID can finish
+// first (different agents, including a new master after a pivot).
+func (s *Store) SettledTurnID(ctx context.Context) (int64, error) {
+	var id int64
+	err := s.rdb.QueryRowContext(ctx, `SELECT COALESCE(
+ (SELECT MIN(id)-1 FROM turns WHERE status IN ('pending','running')),
+ (SELECT MAX(id) FROM turns),0)`).Scan(&id)
+	return id, err
+}
+
 func (s *Store) LatestTurnID(ctx context.Context) (int64, error) {
 	var id int64
 	err := s.rdb.QueryRowContext(ctx, "SELECT COALESCE(MAX(id),0) FROM turns").Scan(&id)

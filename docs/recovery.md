@@ -6,6 +6,8 @@
 
 ## 1. 现场与证据
 
+崩溃恢复时，守护进程在同一事务中把遗留的 `running` 轮次标为 `interrupted`，每轮向所属 Agent 的 `turns_used` 补记一次。再次重启不会重复扣减。尚未开始的 `pending` 轮次不在本次补扣范围内。这里统计的是执行轮数，不能由此推断模型服务商收费。确认中断不会退回轮次，也不会重新执行。
+
 - `aed status [config.toml]` 查看 Agent 状态、Worktree 分支、Lease 和未结 Obligation（配置是位置参数，无 `-c`）。`aed master [-c config.toml]` 查看主控；`aed master -c config.toml set <agent_id>` 强制切换 `role/master`（目标必须已注册，递增 `epoch`，写 Retained `sys/instance/master` `{holder,epoch}`；不停止旧轮、不迁移 wait 或订阅）。
 - 交接前置：旧主控若仍保留 `inbox/master` 的 wake 订阅，会继续按主题匹配被唤醒；交接前让它结束当前轮，并由它自己调用 `aed_watch({"unsubscribe":["inbox/master"]})`（`subscribe` 子项需 `sub:<filter>`，`wake=true` 还需 `wake:<filter>`；`unsubscribe` 不查权限）。新主控不会自动获得摘要；用 `aed pub [-c config.toml] inbox/master '<文本或JSON>'` 发送交接说明（`inbox/master` 的 `effective_target` 动态指向当前 `role/master` 持有者，Wire 同时转发 `inbox/<holder>`）。`aed shock [-c config.toml] <agent_id> [message]` 只是人工向 `inbox/<id>` 发 `{"shock":...}` 唤醒。
 - 停摆定位：`aed status` 中状态可能是 `stopped` 或 `fault`；`aed interrupted [-c config.toml] list` 列出 `turn=<id> agent=<id> trigger_seqs=...` 和人工重派提示（`aed pub inbox/<agent> '<fresh instructions>'`）。`aed interrupted [-c config.toml] ack <turn_id>` 只记录确认，不重放、不发事件；仅接受未确认的 `interrupted` 轮次，重复确认报 `[ESTALE]`。

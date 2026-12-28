@@ -69,7 +69,7 @@ type pendingDebounce struct {
 type humanPromptReq struct {
 	text      string
 	eventSeq  int64
-	onUpdate  func(any)
+	onUpdate  func(int64, any)
 	done      chan humanPromptResp
 	cancelled bool
 }
@@ -321,7 +321,7 @@ func (r *Reconciler) hasConcurrentCapacityLocked() bool {
 	return limit <= 0 || len(r.activeTurns) < limit
 }
 
-func (r *Reconciler) QueueHumanPrompt(ctx context.Context, text string, onUpdate func(any)) (*TurnOutput, error) {
+func (r *Reconciler) QueueHumanPrompt(ctx context.Context, text string, onUpdate func(int64, any)) (*TurnOutput, error) {
 	if err := r.store.CheckTurnLimit(ctx, r.cfg.Instance.MaxTotalTurns); err != nil {
 		return nil, err
 	}
@@ -842,7 +842,9 @@ func (r *Reconciler) runCommittedTurn(
 	var onUpdate func(any)
 	if hreq != nil {
 		humanPromptText = hreq.text
-		onUpdate = hreq.onUpdate
+		if hreq.onUpdate != nil {
+			onUpdate = func(data any) { hreq.onUpdate(turn.ID, data) }
+		}
 	}
 	wakeType := turn.WakeType
 	if wakeType == "" {

@@ -85,19 +85,22 @@ func TestCrashChargesOnce(t *testing.T) {
 	if e = s.Close(); e != nil {
 		t.Fatal(e)
 	}
-	s, e = Open(p)
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer s.Close()
-	for range 2 {
-		if _, e = s.MarkInterruptedRunningTurns(c); e != nil {
+	for boot := 1; boot <= 2; boot++ {
+		s, e = Open(p)
+		if e != nil {
 			t.Fatal(e)
 		}
-	}
-	a, e := s.GetAgent(c, "a")
-	if e != nil || a.TurnsUsed != 1 {
-		t.Fatal(a, e)
+		affected, err := s.MarkInterruptedRunningTurns(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, e := s.GetAgent(c, "a")
+		if e != nil || a.TurnsUsed != 1 || len(affected) != 2-boot {
+			t.Fatalf("boot %d: agent=%+v affected=%v err=%v", boot, a, affected, e)
+		}
+		if e = s.Close(); e != nil {
+			t.Fatal(e)
+		}
 	}
 }
 

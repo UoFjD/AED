@@ -39,9 +39,11 @@ type Server struct {
 
 	mu             sync.Mutex
 	lastSeenTurnID int64
-	inFlightCount  int
-	pendingPerms   map[string]harness.PermissionRequest
-	promptWG       sync.WaitGroup
+	// IDs already shown beyond an unfinished master turn, including live replies.
+	seenAhead     map[int64]bool
+	inFlightCount int
+	pendingPerms  map[string]harness.PermissionRequest
+	promptWG      sync.WaitGroup
 }
 
 func New(client *daemon.Client, r io.Reader, w io.Writer) *Server {
@@ -49,6 +51,7 @@ func New(client *daemon.Client, r io.Reader, w io.Writer) *Server {
 		client:       client,
 		r:            r,
 		w:            w,
+		seenAhead:    make(map[int64]bool),
 		pendingPerms: make(map[string]harness.PermissionRequest),
 	}
 }
@@ -131,54 +134,42 @@ func (s *Server) Serve(ctx context.Context) error {
 				},
 			})
 
-		case "session/new":
-			// Non-destructive attach (like tmux attach): do NOT reset Master session
-			cursor, err := s.client.ACPCursor()
+		case "session/new", "session/load":
+			// Attach skips settled history. Load replays the current snapshot,
+			// including text already recorded for a still-running turn.
+			attach := msg.Method == "session/new"
+			var since int64
+			var hist []daemon.HistoryTurn
+			var err error
+			if attach {
+				since, err = s.client.ACPCursor()
+			}
+			if err == nil {
+				hist, err = s.client.ACPHistory(serveCtx, since, attach)
+			}
 			if err != nil {
 				_ = s.send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": &rpcErr{Code: -32000, Message: err.Error()}})
 				continue
 			}
-			s.mu.Lock()
-			s.lastSeenTurnID = cursor
-			s.mu.Unlock()
-			_ = s.send(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      msg.ID,
-				"result": map[string]any{
-					"sessionId": logicalSessionID,
-				},
-			})
-
-		case "session/load":
-			// Replay full master timeline (with Master Pivot dividers) before returning result
-			hist, err := s.client.ACPHistory(serveCtx, 0, false)
-			if err != nil {
-				_ = s.send(map[string]any{
-					"jsonrpc": "2.0",
-					"id":      msg.ID,
-					"error":   &rpcErr{Code: -32000, Message: err.Error()},
-				})
-				continue
-			}
-			var maxID int64
-			for _, ht := range hist {
-				if ht.PivotFrom != "" {
-					s.emitTextChunk("agent_message_chunk", fmt.Sprintf("\n--- Master pivot: %s -> %s ---\n", ht.PivotFrom, ht.Turn.AgentID))
-				}
-				for _, it := range ht.Items {
-					switch it.Kind {
-					case "user_text":
-						s.emitTextChunk("user_message_chunk", it.ContentText)
-					case "agent_text":
-						s.emitTextChunk("agent_message_chunk", it.ContentText)
+			if !attach {
+				for _, ht := range hist {
+					if ht.PivotFrom != "" {
+						s.emitTextChunk("agent_message_chunk", fmt.Sprintf("\n--- Master pivot: %s -> %s ---\n", ht.PivotFrom, ht.Turn.AgentID))
+					}
+					for _, it := range ht.Items {
+						switch it.Kind {
+						case "user_text":
+							s.emitTextChunk("user_message_chunk", it.ContentText)
+						case "agent_text":
+							s.emitTextChunk("agent_message_chunk", it.ContentText)
+						}
 					}
 				}
-				if ht.Turn.ID > maxID {
-					maxID = ht.Turn.ID
-				}
 			}
 			s.mu.Lock()
-			s.lastSeenTurnID = maxID
+			s.lastSeenTurnID = since
+			clear(s.seenAhead)
+			s.consumeHistory(hist, false)
 			s.mu.Unlock()
 			_ = s.send(map[string]any{
 				"jsonrpc": "2.0",
@@ -256,6 +247,48 @@ func (s *Server) Serve(ctx context.Context) error {
 	return sc.Err()
 }
 
+// consumeHistory runs under mu. Advance only through a settled prefix of
+// the master timeline. Worker IDs do not participate. A delivered ID can
+// be forgotten as soon as the prefix catches up to it.
+func (s *Server) consumeHistory(hist []daemon.HistoryTurn, notify bool) string {
+	label := "Background turns completed"
+	var summaries []string
+	gap := false
+	for _, ht := range hist {
+		tr := ht.Turn
+		if tr.ID <= s.lastSeenTurnID {
+			continue
+		}
+		if tr.Status == "pending" || tr.Status == "running" {
+			gap = true
+			continue
+		}
+		if notify && !s.seenAhead[tr.ID] {
+			if ht.PivotFrom != "" {
+				summaries = append(summaries, fmt.Sprintf("pivot %s->%s", ht.PivotFrom, tr.AgentID))
+			}
+			reason := tr.StopReason
+			if tr.Status != "completed" || reason == "cancelled" || reason == "error" || reason == "failed" {
+				label = "Background turns"
+			}
+			if reason == "" || tr.Status != "completed" {
+				reason = tr.Status
+			}
+			summaries = append(summaries, fmt.Sprintf("turn#%d(%s:%s)", tr.ID, tr.AgentID, reason))
+		}
+		if gap {
+			s.seenAhead[tr.ID] = true
+		} else {
+			delete(s.seenAhead, tr.ID)
+			s.lastSeenTurnID = tr.ID
+		}
+	}
+	if len(summaries) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("[%s: %s]\n", label, strings.Join(summaries, ", "))
+}
+
 func (s *Server) handlePrompt(ctx context.Context, reqID json.RawMessage, text string) {
 	defer s.promptWG.Done()
 
@@ -272,22 +305,31 @@ func (s *Server) handlePrompt(ctx context.Context, reqID json.RawMessage, text s
 		s.mu.Unlock()
 	}()
 
-	// Sync any background Master turns completed while idle as a concise prefix summary
-	if hist, err := s.client.ACPHistory(ctx, lastSeen, true); err == nil && len(hist) > 0 {
-		var summaries []string
-		for _, ht := range hist {
-			if ht.PivotFrom != "" {
-				summaries = append(summaries, fmt.Sprintf("pivot %s->%s", ht.PivotFrom, ht.Turn.AgentID))
-			}
-			summaries = append(summaries, fmt.Sprintf("turn#%d(%s:%s)", ht.Turn.ID, ht.Turn.AgentID, ht.Turn.StopReason))
-			if ht.Turn.ID > lastSeen {
-				lastSeen = ht.Turn.ID
-			}
+	// A queued prompt may start long after the request arrived. Read the
+	// prefix at the first stream frame, before forwarding any live text.
+	// Even a fast adapter may have completed by the time we see its frame.
+	synced := false
+	syncPrefix := func(id int64) {
+		if synced {
+			return
 		}
-		s.emitTextChunk("agent_message_chunk", fmt.Sprintf("[Background turns completed: %s]\n", strings.Join(summaries, ", ")))
+		synced = true
+		hist, err := s.client.ACPHistory(ctx, lastSeen, true)
+		s.mu.Lock()
+		if id > s.lastSeenTurnID {
+			s.seenAhead[id] = true
+		}
+		var text string
+		if err == nil {
+			text = s.consumeHistory(hist, true)
+		}
+		s.mu.Unlock()
+		if text != "" {
+			s.emitTextChunk("agent_message_chunk", text)
+		}
 	}
-
-	out, err := s.client.ACPPrompt(ctx, text, func(raw json.RawMessage) {
+	out, err := s.client.ACPPrompt(ctx, text, func(id int64, raw json.RawMessage) {
+		syncPrefix(id)
 		var m map[string]any
 		if err := json.Unmarshal(raw, &m); err != nil {
 			return
@@ -302,6 +344,9 @@ func (s *Server) handlePrompt(ctx context.Context, reqID json.RawMessage, text s
 	if ctx.Err() != nil {
 		return
 	}
+	if out != nil {
+		syncPrefix(out.TurnID)
+	}
 	if err != nil {
 		_ = s.send(map[string]any{
 			"jsonrpc": "2.0",
@@ -310,14 +355,6 @@ func (s *Server) handlePrompt(ctx context.Context, reqID json.RawMessage, text s
 		})
 		return
 	}
-
-	s.mu.Lock()
-	if out != nil && out.TurnID > s.lastSeenTurnID {
-		s.lastSeenTurnID = out.TurnID
-	} else if lastSeen > s.lastSeenTurnID {
-		s.lastSeenTurnID = lastSeen
-	}
-	s.mu.Unlock()
 
 	stopReason := "end_turn"
 	if out != nil && out.StopReason != "" {
@@ -339,13 +376,26 @@ func (s *Server) watchPermissions(ctx context.Context, ch <-chan harness.Permiss
 			if !ok {
 				return
 			}
+			// The daemon accepts a boolean decision. Offer exactly the one-shot
+			// options the adapter will receive for that decision.
+			options := make([]harness.PermissionOption, 0, 2)
+			for _, allow := range []bool{true, false} {
+				if opt := harness.PickOption(pr.Options, allow); opt.OptionID != "" {
+					options = append(options, opt)
+				}
+			}
+			pr.Options = options
 			s.mu.Lock()
 			active := s.inFlightCount > 0
-			if active {
+			if active && len(options) > 0 {
 				s.pendingPerms[pr.ReqID] = pr
 			}
 			s.mu.Unlock()
 			if !active {
+				continue
+			}
+			if len(options) == 0 {
+				_ = s.client.Approve(ctx, pr.ReqID, false, "no one-shot options")
 				continue
 			}
 
