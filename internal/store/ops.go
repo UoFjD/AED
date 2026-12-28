@@ -1463,6 +1463,12 @@ func (s *Store) MarkTurnRunning(ctx context.Context, turnID int64, gitStart *Git
 	return err
 }
 
+func (s *Store) CountTurns(ctx context.Context) (int, error) {
+	var n int
+	err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM turns`).Scan(&n)
+	return n, err
+}
+
 func (s *Store) ListPendingTurns(ctx context.Context, agentID string) ([]Turn, error) {
 	q := `SELECT ` + turnCols + ` FROM turns WHERE status = 'pending'`
 	var args []any

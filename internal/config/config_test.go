@@ -166,6 +166,66 @@ host = "ssh://user@fpga"
 	}
 }
 
+func TestLoadInstanceTurnLimits(t *testing.T) {
+	write := func(t *testing.T, limits string) (*config.Config, error) {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "aed.toml")
+		body := `[instance]
+initial_master = "a"
+` + limits + `
+[presets.p]
+command = "dummy"
+[agents.a]
+preset = "p"
+`
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return config.Load(p)
+	}
+
+	cfg, err := write(t, "")
+	if err != nil {
+		t.Fatalf("Load default limits: %v", err)
+	}
+	if cfg.Instance.MaxConcurrentTurns != 0 || cfg.Instance.MaxTotalTurns != 0 {
+		t.Fatalf("unset limits = (%d,%d), want (0,0) unlimited", cfg.Instance.MaxConcurrentTurns, cfg.Instance.MaxTotalTurns)
+	}
+
+	cfg, err = write(t, "max_concurrent_turns = 0\nmax_total_turns = 0\n")
+	if err != nil {
+		t.Fatalf("Load zero limits: %v", err)
+	}
+	if cfg.Instance.MaxConcurrentTurns != 0 || cfg.Instance.MaxTotalTurns != 0 {
+		t.Fatalf("zero limits = (%d,%d), want (0,0) unlimited", cfg.Instance.MaxConcurrentTurns, cfg.Instance.MaxTotalTurns)
+	}
+
+	cfg, err = write(t, "max_concurrent_turns = 2\nmax_total_turns = 7\n")
+	if err != nil {
+		t.Fatalf("Load positive limits: %v", err)
+	}
+	if cfg.Instance.MaxConcurrentTurns != 2 || cfg.Instance.MaxTotalTurns != 7 {
+		t.Fatalf("positive limits = (%d,%d), want (2,7)", cfg.Instance.MaxConcurrentTurns, cfg.Instance.MaxTotalTurns)
+	}
+
+	for _, tc := range []struct {
+		name, limits, want string
+	}{
+		{"negative concurrent", "max_concurrent_turns = -1\n", "max_concurrent_turns"},
+		{"negative total", "max_total_turns = -2\n", "max_total_turns"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := write(t, tc.limits)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
 func TestResolvePathsShortSocketUnderSunPathLimit(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", "/tmp/aed-rt-test")
 	deepWorkspace := filepath.Join("/tmp", strings.Repeat("verylongdir/", 12), "project")

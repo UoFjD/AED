@@ -92,6 +92,7 @@ type Reconciler struct {
 	trigger chan struct{}
 	wg      sync.WaitGroup
 
+	createMu           sync.Mutex // serializes total-turn quota checks with new turn commits
 	mu                 sync.Mutex
 	flatlined          bool
 	activeTurns        map[string]*activeTurnState
@@ -319,7 +320,53 @@ func (r *Reconciler) cancelQueuedHumanPrompt(req *humanPromptReq) {
 	}
 }
 
+type launchResult int
+
+const (
+	launchDeferred launchResult = iota
+	launchStarted
+	launchRejected
+)
+
+func (r *Reconciler) maxConcurrentTurns() int {
+	if r.cfg == nil {
+		return 0
+	}
+	return r.cfg.Instance.MaxConcurrentTurns
+}
+
+func (r *Reconciler) hasConcurrentCapacityLocked() bool {
+	limit := r.maxConcurrentTurns()
+	return limit <= 0 || len(r.activeTurns) < limit
+}
+
+func (r *Reconciler) totalTurnsExhausted(ctx context.Context) (bool, error) {
+	if r.cfg == nil || r.cfg.Instance.MaxTotalTurns <= 0 {
+		return false, nil
+	}
+	n, err := r.store.CountTurns(ctx)
+	if err != nil {
+		return false, err
+	}
+	return n >= r.cfg.Instance.MaxTotalTurns, nil
+}
+
+func (r *Reconciler) totalTurnsExhaustedError() error {
+	limit := 0
+	if r.cfg != nil {
+		limit = r.cfg.Instance.MaxTotalTurns
+	}
+	return fmt.Errorf("human prompt refused: instance max_total_turns=%d reached (turn budget exhausted)", limit)
+}
+
 func (r *Reconciler) QueueHumanPrompt(ctx context.Context, text string, onUpdate func(any)) (*TurnOutput, error) {
+	exhausted, err := r.totalTurnsExhausted(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("check total turn limit: %w", err)
+	}
+	if exhausted {
+		return nil, r.totalTurnsExhaustedError()
+	}
 	payload, _ := json.Marshal(map[string]string{"prompt": text})
 	res, err := r.hub.Ingress(ctx, hub.IngressRequest{
 		Topic:       "inbox/master",
@@ -484,8 +531,9 @@ func (r *Reconciler) reconcileOnce() {
 
 		// Priority 0 (P0-3): Replay any atomically committed 'pending' turn left over from a crash
 		if pending, err := r.store.ListPendingTurns(ctx, ag.ID); err == nil && len(pending) > 0 {
-			r.dispatchExistingTurn(ag, &pending[0], nil)
-			anyRunning = true
+			if r.dispatchExistingTurn(ag, &pending[0], nil) {
+				anyRunning = true
+			}
 			continue
 		}
 
@@ -493,24 +541,27 @@ func (r *Reconciler) reconcileOnce() {
 		if ag.ID == masterID {
 			r.mu.Lock()
 			var hreq *humanPromptReq
-			for len(r.humanQueue) > 0 {
+			if len(r.humanQueue) > 0 {
 				hreq = r.humanQueue[0]
-				r.humanQueue = r.humanQueue[1:]
-				if hreq.cancelled {
-					hreq = nil
-					continue
-				}
-				break
 			}
 			r.mu.Unlock()
 			if hreq != nil {
-				r.launchTurn(wakeCandidate{
+				res := r.launchTurn(wakeCandidate{
 					agent:    ag,
 					wakeType: "human_prompt",
 					fast:     true,
 					humanReq: hreq,
 				})
-				anyRunning = true
+				if res != launchDeferred {
+					r.mu.Lock()
+					if len(r.humanQueue) > 0 && r.humanQueue[0] == hreq {
+						r.humanQueue = r.humanQueue[1:]
+					}
+					r.mu.Unlock()
+				}
+				if res == launchStarted {
+					anyRunning = true
+				}
 				continue
 			}
 		}
@@ -891,9 +942,26 @@ func (r *Reconciler) fireDebounce(agentID string) {
 	r.launchTurn(*cand)
 }
 
-func (r *Reconciler) launchTurn(cand wakeCandidate) {
+func (r *Reconciler) launchTurn(cand wakeCandidate) launchResult {
 	ctx := r.baseCtx
 	ag := cand.agent
+
+	r.createMu.Lock()
+	defer r.createMu.Unlock()
+
+	exhausted, err := r.totalTurnsExhausted(ctx)
+	if err != nil {
+		if cand.humanReq != nil {
+			cand.humanReq.done <- humanPromptResp{err: fmt.Errorf("check total turn limit: %w", err)}
+		}
+		return launchRejected
+	}
+	if exhausted {
+		if cand.humanReq != nil {
+			cand.humanReq.done <- humanPromptResp{err: r.totalTurnsExhaustedError()}
+		}
+		return launchRejected
+	}
 
 	// Cancel deadlock timer while any turn is active
 	r.mu.Lock()
@@ -902,19 +970,19 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) {
 		if cand.humanReq != nil {
 			cand.humanReq.done <- humanPromptResp{err: fmt.Errorf("instance is flatlined")}
 		}
-		return
+		return launchRejected
 	}
 	if cand.humanReq != nil && cand.humanReq.cancelled {
 		r.mu.Unlock()
-		return
+		return launchRejected
 	}
 	if _, running := r.activeTurns[ag.ID]; running {
-		// A debounce callback can win the slot after the queue was popped.
-		if cand.humanReq != nil {
-			r.humanQueue = append([]*humanPromptReq{cand.humanReq}, r.humanQueue...)
-		}
 		r.mu.Unlock()
-		return
+		return launchDeferred
+	}
+	if !r.hasConcurrentCapacityLocked() {
+		r.mu.Unlock()
+		return launchDeferred
 	}
 	if r.deadlockTimer != nil {
 		r.deadlockTimer.Stop()
@@ -1009,22 +1077,27 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) {
 		if cand.humanReq != nil {
 			cand.humanReq.done <- humanPromptResp{err: err}
 		}
-		return
+		return launchRejected
 	}
 
 	r.runCommittedTurn(turnCtx, turnCancel, at, ag, turn, cand.events, recoveryPrev, cand.humanReq)
+	return launchStarted
 }
 
-func (r *Reconciler) dispatchExistingTurn(ag store.Agent, turn *store.Turn, hreq *humanPromptReq) {
+func (r *Reconciler) dispatchExistingTurn(ag store.Agent, turn *store.Turn, hreq *humanPromptReq) bool {
 	ctx := r.baseCtx
 	r.mu.Lock()
 	if r.flatlined {
 		r.mu.Unlock()
-		return
+		return false
 	}
 	if _, running := r.activeTurns[ag.ID]; running {
 		r.mu.Unlock()
-		return
+		return false
+	}
+	if !r.hasConcurrentCapacityLocked() {
+		r.mu.Unlock()
+		return false
 	}
 	if r.deadlockTimer != nil {
 		r.deadlockTimer.Stop()
@@ -1043,6 +1116,7 @@ func (r *Reconciler) dispatchExistingTurn(ag store.Agent, turn *store.Turn, hreq
 
 	evs, _ := r.store.GetEventsBySeqs(ctx, turn.TriggerSeqs)
 	r.runCommittedTurn(turnCtx, turnCancel, at, ag, turn, evs, recoveryPrev, hreq)
+	return true
 }
 
 func (r *Reconciler) runCommittedTurn(

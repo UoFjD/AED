@@ -59,6 +59,11 @@ func (r *scriptRunner) inputsFor(agentID string) []reconcile.TurnInput {
 
 func setupReconcilerEnv(t *testing.T, debounceMS int, agents map[string]config.AgentConfig, dbPath ...*string) (*store.Store, *hub.Hub, *reconcile.Reconciler, *scriptRunner) {
 	t.Helper()
+	return setupReconcilerEnvInstance(t, debounceMS, agents, nil, dbPath...)
+}
+
+func setupReconcilerEnvInstance(t *testing.T, debounceMS int, agents map[string]config.AgentConfig, configure func(*config.InstanceConfig), dbPath ...*string) (*store.Store, *hub.Hub, *reconcile.Reconciler, *scriptRunner) {
+	t.Helper()
 	ws := t.TempDir()
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	paths, err := config.ResolvePaths(ws)
@@ -88,6 +93,9 @@ func setupReconcilerEnv(t *testing.T, debounceMS int, agents map[string]config.A
 			GroundingPrincipals: []string{"ext:*"},
 		},
 		Agents: agents,
+	}
+	if configure != nil {
+		configure(&cfg.Instance)
 	}
 
 	ctx := context.Background()

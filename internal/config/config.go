@@ -28,6 +28,8 @@ type InstanceConfig struct {
 	WakeDebounceMS           int    `toml:"wake_debounce_ms"`
 	DefaultLeaseTTLSec       int    `toml:"default_lease_ttl_sec"`
 	AllowAgentMasterTransfer bool   `toml:"allow_agent_master_transfer"`
+	MaxConcurrentTurns       int    `toml:"max_concurrent_turns"`
+	MaxTotalTurns            int    `toml:"max_total_turns"`
 }
 
 type MQTTConfig struct {
@@ -114,6 +116,12 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.Instance.DefaultLeaseTTLSec <= 0 {
 		cfg.Instance.DefaultLeaseTTLSec = 900
+	}
+	if cfg.Instance.MaxConcurrentTurns < 0 {
+		return nil, fmt.Errorf("instance.max_concurrent_turns must be >= 0")
+	}
+	if cfg.Instance.MaxTotalTurns < 0 {
+		return nil, fmt.Errorf("instance.max_total_turns must be >= 0")
 	}
 
 	if cfg.MQTT.UnixSocketRaw == nil {
