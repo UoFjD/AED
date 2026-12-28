@@ -55,41 +55,19 @@ func IsRunning(paths config.Paths) bool {
 	return true
 }
 
-type lockProbeState int
-
-const (
-	lockProbeMissing lockProbeState = iota
-	lockProbeFree
-	lockProbeHeld
-)
-
-func probeInstanceLock(lockPath string) (lockProbeState, error) {
-	f, err := os.OpenFile(lockPath, os.O_RDWR, 0o600)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return lockProbeMissing, nil
-		}
-		return lockProbeMissing, fmt.Errorf("open lock file %s: %w", lockPath, err)
-	}
-	defer f.Close()
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		if err == unix.EWOULDBLOCK || err == unix.EAGAIN {
-			return lockProbeHeld, nil
-		}
-		return lockProbeMissing, fmt.Errorf("flock lock file %s: %w", lockPath, err)
-	}
-	if err := unix.Flock(int(f.Fd()), unix.LOCK_UN); err != nil {
-		return lockProbeMissing, fmt.Errorf("unlock lock file %s: %w", lockPath, err)
-	}
-	return lockProbeFree, nil
-}
-
-// InstanceLockHeld reports whether the instance lock is currently held. A
-// missing lock file counts as not held; unexpected lock errors are returned.
+// InstanceLockHeld checks ownership independently of control socket readiness.
 func InstanceLockHeld(lockPath string) (bool, error) {
-	state, err := probeInstanceLock(lockPath)
+	f, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
-	return state == lockProbeHeld, nil
+	defer f.Close() // also releases any lock acquired by this probe
+	err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	if err == unix.EWOULDBLOCK {
+		return true, nil
+	}
+	return false, err
 }

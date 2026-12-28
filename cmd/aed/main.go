@@ -196,6 +196,9 @@ func cmdDown(args []string) error {
 		return err
 	}
 	if !daemon.IsRunning(paths) {
+		if err := waitForDaemonStop(paths, 5*time.Second); err != nil {
+			return err
+		}
 		fmt.Printf("aed instance %q is not running\n", cfg.Instance.Name)
 		return nil
 	}
