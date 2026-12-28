@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -53,6 +54,8 @@ func main() {
 		err = cmdFlatline(args)
 	case "resume":
 		err = cmdResume(args)
+	case "interrupted":
+		err = cmdInterrupted(args)
 	case "mcp-stdio":
 		err = cmdMCPStdio(args)
 	case "_daemon":
@@ -87,6 +90,8 @@ Usage:
   aed shock [-c config.toml] <agent_id> [message]
   aed flatline [-c config.toml]
   aed resume [-c config.toml]
+  aed interrupted [-c config.toml] [list]
+  aed interrupted [-c config.toml] ack <turn_id>
   aed mcp-stdio --sock <sock> --agent <id> --token <token>`)
 }
 
@@ -470,6 +475,55 @@ func cmdResume(args []string) error {
 	}
 	fmt.Println("instance resumed")
 	return nil
+}
+
+func formatTriggerSeqs(seqs []int64) string {
+	if seqs == nil {
+		seqs = []int64{}
+	}
+	b, _ := json.Marshal(seqs)
+	return string(b)
+}
+
+func cmdInterrupted(args []string) error {
+	cl, rest, err := dialFromFlag(args)
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	ctx := context.Background()
+	if len(rest) == 0 || (len(rest) == 1 && rest[0] == "list") {
+		turns, err := cl.ListInterruptedTurns(ctx)
+		if err != nil {
+			return err
+		}
+		if len(turns) == 0 {
+			fmt.Println("no pending interrupted turns")
+			return nil
+		}
+		for _, t := range turns {
+			fmt.Printf("turn=%d agent=%s trigger_seqs=%s\n", t.ID, t.AgentID, formatTriggerSeqs(t.TriggerSeqs))
+			fmt.Printf("  re-dispatch (manual): aed pub inbox/%s '<fresh instructions>'\n", t.AgentID)
+		}
+		return nil
+	}
+	if rest[0] == "ack" {
+		if len(rest) != 2 {
+			return fmt.Errorf("usage: aed interrupted [-c config.toml] ack <turn_id>")
+		}
+		id, err := strconv.ParseInt(rest[1], 10, 64)
+		if err != nil || id <= 0 {
+			return fmt.Errorf("invalid turn id %q", rest[1])
+		}
+		turn, err := cl.AcknowledgeInterruptedTurn(ctx, id)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("acknowledged turn=%d agent=%s trigger_seqs=%s\n", turn.ID, turn.AgentID, formatTriggerSeqs(turn.TriggerSeqs))
+		fmt.Printf("  re-dispatch (manual): aed pub inbox/%s '<fresh instructions>'\n", turn.AgentID)
+		return nil
+	}
+	return fmt.Errorf("usage: aed interrupted [-c config.toml] [list | ack <turn_id>]")
 }
 
 func cmdMCPStdio(args []string) error {

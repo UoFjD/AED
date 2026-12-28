@@ -117,7 +117,8 @@ CREATE TABLE IF NOT EXISTS turns (
     output_tokens       INTEGER DEFAULT 0,
     stop_reason         TEXT,
     started_at          INTEGER NOT NULL,
-    ended_at            INTEGER
+    ended_at            INTEGER,
+    acknowledged_at     INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS transcript_items (

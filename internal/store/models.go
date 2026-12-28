@@ -115,23 +115,24 @@ type Lease struct {
 }
 
 type Turn struct {
-	ID           int64      `json:"id"`
-	AgentID      string     `json:"agent_id"`
-	TriggerSeqs  []int64    `json:"trigger_seqs"`
-	InheritedTTL int        `json:"inherited_ttl"`
-	Status       string     `json:"status"` // "pending" | "running" | "completed" | "interrupted"
-	WakeType     string     `json:"wake_type,omitempty"`
-	WaitID       string     `json:"wait_id,omitempty"`
-	HumanPrompt  string     `json:"human_prompt,omitempty"`
-	GitStart     *GitAnchor `json:"git_start,omitempty"`
-	GitEnd       *GitAnchor `json:"git_end,omitempty"`
-	InputTokens  int        `json:"input_tokens"`
-	CachedTokens int        `json:"cached_tokens"`
-	OutputTokens int        `json:"output_tokens"`
-	StopReason   string     `json:"stop_reason,omitempty"`
-	StartedAt    int64      `json:"started_at"`
-	EndedAt      *int64     `json:"ended_at,omitempty"`
-	Truncated    bool       `json:"truncated,omitempty"`
+	ID             int64      `json:"id"`
+	AgentID        string     `json:"agent_id"`
+	TriggerSeqs    []int64    `json:"trigger_seqs"`
+	InheritedTTL   int        `json:"inherited_ttl"`
+	Status         string     `json:"status"` // "pending" | "running" | "completed" | "interrupted"
+	WakeType       string     `json:"wake_type,omitempty"`
+	WaitID         string     `json:"wait_id,omitempty"`
+	HumanPrompt    string     `json:"human_prompt,omitempty"`
+	GitStart       *GitAnchor `json:"git_start,omitempty"`
+	GitEnd         *GitAnchor `json:"git_end,omitempty"`
+	InputTokens    int        `json:"input_tokens"`
+	CachedTokens   int        `json:"cached_tokens"`
+	OutputTokens   int        `json:"output_tokens"`
+	StopReason     string     `json:"stop_reason,omitempty"`
+	StartedAt      int64      `json:"started_at"`
+	EndedAt        *int64     `json:"ended_at,omitempty"`
+	AcknowledgedAt *int64     `json:"acknowledged_at,omitempty"`
+	Truncated      bool       `json:"truncated,omitempty"`
 }
 
 type WakeCommitParams struct {

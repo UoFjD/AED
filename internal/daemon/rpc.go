@@ -234,6 +234,32 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 				_ = writeLine(rpcResp{OK: true, Result: json.RawMessage(respBytes)})
 			}
 
+		case "interrupted.list":
+			turns, err := d.store.ListPendingInterruptedTurns(ctx)
+			if err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+				continue
+			}
+			if turns == nil {
+				turns = []store.Turn{}
+			}
+			_ = writeLine(rpcResp{OK: true, Result: turns})
+
+		case "interrupted.ack":
+			var p struct {
+				TurnID int64 `json:"turn_id"`
+			}
+			if err := json.Unmarshal(req.Params, &p); err != nil || p.TurnID <= 0 {
+				_ = writeLine(rpcResp{OK: false, Error: "turn_id required"})
+				continue
+			}
+			turn, err := d.store.AcknowledgeInterruptedTurn(ctx, p.TurnID)
+			if err != nil {
+				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+			} else {
+				_ = writeLine(rpcResp{OK: true, Result: turn})
+			}
+
 		case "acp.history":
 			var p struct {
 				SinceTurnID int64 `json:"since_turn_id"`

@@ -1556,10 +1556,10 @@ func scanTurn(sc interface{ Scan(...any) error }) (Turn, error) {
 	var t Turn
 	var trigStr string
 	var status, wt, wid, hp, gs, ge, sr sql.NullString
-	var ended sql.NullInt64
+	var ended, acked sql.NullInt64
 	err := sc.Scan(
 		&t.ID, &t.AgentID, &trigStr, &t.InheritedTTL, &status, &wt, &wid, &hp, &gs, &ge,
-		&t.InputTokens, &t.CachedTokens, &t.OutputTokens, &sr, &t.StartedAt, &ended,
+		&t.InputTokens, &t.CachedTokens, &t.OutputTokens, &sr, &t.StartedAt, &ended, &acked,
 	)
 	if err != nil {
 		return Turn{}, err
@@ -1573,11 +1573,69 @@ func scanTurn(sc interface{ Scan(...any) error }) (Turn, error) {
 	t.GitEnd = unmarshalAnchor(ge)
 	t.StopReason = sr.String
 	t.EndedAt = ptrInt64(ended)
+	t.AcknowledgedAt = ptrInt64(acked)
 	return t, nil
 }
 
 const turnCols = `id, agent_id, trigger_seqs_json, inherited_ttl, status, wake_type, wait_id, human_prompt,
-	git_start_json, git_end_json, input_tokens, cached_tokens, output_tokens, stop_reason, started_at, ended_at`
+	git_start_json, git_end_json, input_tokens, cached_tokens, output_tokens, stop_reason, started_at, ended_at, acknowledged_at`
+
+func (s *Store) ListPendingInterruptedTurns(ctx context.Context) ([]Turn, error) {
+	rows, err := s.rdb.QueryContext(ctx,
+		`SELECT `+turnCols+` FROM turns WHERE status = 'interrupted' AND acknowledged_at IS NULL ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Turn
+	for rows.Next() {
+		t, err := scanTurn(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AcknowledgeInterruptedTurn(ctx context.Context, turnID int64) (*Turn, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	var status string
+	var ack sql.NullInt64
+	err := s.wdb.QueryRowContext(ctx, `SELECT status, acknowledged_at FROM turns WHERE id = ?`, turnID).Scan(&status, &ack)
+	if err == sql.ErrNoRows {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if status != "interrupted" {
+		return nil, fmt.Errorf("[ESTALE] turn %d is not interrupted (status=%s)", turnID, status)
+	}
+	if ack.Valid {
+		return nil, fmt.Errorf("[ESTALE] turn %d already acknowledged", turnID)
+	}
+	res, err := s.wdb.ExecContext(ctx,
+		`UPDATE turns SET acknowledged_at = ? WHERE id = ? AND status = 'interrupted' AND acknowledged_at IS NULL`,
+		nowMS(), turnID)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n != 1 {
+		return nil, fmt.Errorf("[ESTALE] turn %d changed while acknowledging", turnID)
+	}
+	row := s.wdb.QueryRowContext(ctx, `SELECT `+turnCols+` FROM turns WHERE id = ?`, turnID)
+	t, err := scanTurn(row)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
 
 func (s *Store) GetTurn(ctx context.Context, turnID int64) (*Turn, error) {
 	row := s.rdb.QueryRowContext(ctx, `SELECT `+turnCols+` FROM turns WHERE id = ?`, turnID)

@@ -71,6 +71,7 @@ func migrateTurnWaitColumns(db *sql.DB) error {
 		{"turns", "wake_type", `ALTER TABLE turns ADD COLUMN wake_type TEXT`},
 		{"turns", "wait_id", `ALTER TABLE turns ADD COLUMN wait_id TEXT`},
 		{"turns", "human_prompt", `ALTER TABLE turns ADD COLUMN human_prompt TEXT`},
+		{"turns", "acknowledged_at", `ALTER TABLE turns ADD COLUMN acknowledged_at INTEGER`},
 		{"waits", "armed_ttl", `ALTER TABLE waits ADD COLUMN armed_ttl INTEGER NOT NULL DEFAULT 0`},
 	} {
 		var present bool

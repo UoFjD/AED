@@ -71,7 +71,7 @@ func verifyLegacyTurnWaitMigration(t *testing.T, path string, attempt int) {
 	defer db.Close()
 
 	for table, columns := range map[string][]string{
-		"turns": {"status", "wake_type", "wait_id", "human_prompt"},
+		"turns": {"status", "wake_type", "wait_id", "human_prompt", "acknowledged_at"},
 		"waits": {"armed_ttl"},
 	} {
 		for _, column := range columns {
@@ -87,13 +87,14 @@ func verifyLegacyTurnWaitMigration(t *testing.T, path string, attempt int) {
 
 	var status string
 	var wakeType, waitID, humanPrompt sql.NullString
-	if err = db.QueryRow(`SELECT status, wake_type, wait_id, human_prompt FROM turns WHERE id=1`).
-		Scan(&status, &wakeType, &waitID, &humanPrompt); err != nil {
+	var acknowledgedAt sql.NullInt64
+	if err = db.QueryRow(`SELECT status, wake_type, wait_id, human_prompt, acknowledged_at FROM turns WHERE id=1`).
+		Scan(&status, &wakeType, &waitID, &humanPrompt, &acknowledgedAt); err != nil {
 		t.Fatalf("open %d: read turns: %v", attempt, err)
 	}
-	if status != "completed" || !wakeType.Valid || wakeType.String != "irq" || waitID.Valid || humanPrompt.Valid {
-		t.Fatalf("open %d: turns row = status %q wake_type %v wait_id %v human_prompt %v",
-			attempt, status, wakeType, waitID, humanPrompt)
+	if status != "completed" || !wakeType.Valid || wakeType.String != "irq" || waitID.Valid || humanPrompt.Valid || acknowledgedAt.Valid {
+		t.Fatalf("open %d: turns row = status %q wake_type %v wait_id %v human_prompt %v acknowledged_at %v",
+			attempt, status, wakeType, waitID, humanPrompt, acknowledgedAt)
 	}
 
 	var armedTTL int64
@@ -154,7 +155,7 @@ func TestLegacyTurnWaitMigrationFailureRollsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for _, column := range []string{"status", "wake_type", "wait_id", "human_prompt"} {
+	for _, column := range []string{"status", "wake_type", "wait_id", "human_prompt", "acknowledged_at"} {
 		var present bool
 		if err = db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('turns') WHERE name=?)`, column).Scan(&present); err != nil {
 			t.Fatal(err)

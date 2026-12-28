@@ -177,6 +177,22 @@ func (c *Client) MCPRPC(ctx context.Context, agentID, token string, raw json.Raw
 	return res, nil
 }
 
+func (c *Client) ListInterruptedTurns(ctx context.Context) ([]store.Turn, error) {
+	var turns []store.Turn
+	if err := c.call("interrupted.list", nil, &turns); err != nil {
+		return nil, err
+	}
+	return turns, nil
+}
+
+func (c *Client) AcknowledgeInterruptedTurn(ctx context.Context, turnID int64) (*store.Turn, error) {
+	var turn store.Turn
+	if err := c.call("interrupted.ack", map[string]int64{"turn_id": turnID}, &turn); err != nil {
+		return nil, err
+	}
+	return &turn, nil
+}
+
 func (c *Client) ACPHistory(ctx context.Context, sinceTurnID int64) ([]HistoryTurn, error) {
 	var hist []HistoryTurn
 	if err := c.call("acp.history", map[string]int64{"since_turn_id": sinceTurnID}, &hist); err != nil {
