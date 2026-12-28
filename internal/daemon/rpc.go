@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
 	"sync"
 
 	"github.com/aed-runtime/aed/internal/harness"
@@ -34,6 +35,35 @@ type StatusResult struct {
 	OpenObligations    []store.Obligation               `json:"open_obligations"`
 	PendingPermissions []harness.PermissionRequest      `json:"pending_permissions"`
 	LatestSeq          int64                            `json:"latest_seq"`
+	Verbose            *VerboseStatus                   `json:"verbose,omitempty"`
+}
+
+type VerboseStatus struct {
+	DatabaseBytes int64                         `json:"database_bytes"`
+	Agents        map[string]AgentVerboseStatus `json:"agents"`
+}
+
+type AgentVerboseStatus struct {
+	ReportedModel  string               `json:"reported_model"`
+	RemainingTurns int                  `json:"remaining_turns"`
+	Subscriptions  []store.Subscription `json:"subscriptions,omitempty"`
+	ActiveWaits    []store.Wait         `json:"active_waits,omitempty"`
+	LastTurn       *StatusTurn          `json:"last_turn,omitempty"`
+}
+
+type StatusTurn struct {
+	ID           int64   `json:"id"`
+	Status       string  `json:"status"`
+	WakeType     string  `json:"wake_type,omitempty"`
+	WaitID       string  `json:"wait_id,omitempty"`
+	TriggerSeqs  []int64 `json:"trigger_seqs,omitempty"`
+	InheritedTTL int     `json:"inherited_ttl"`
+	InputTokens  int     `json:"input_tokens"`
+	CachedTokens int     `json:"cached_tokens"`
+	OutputTokens int     `json:"output_tokens"`
+	StopReason   string  `json:"stop_reason,omitempty"`
+	StartedAt    int64   `json:"started_at"`
+	EndedAt      *int64  `json:"ended_at,omitempty"`
 }
 
 type HistoryTurn struct {
@@ -71,7 +101,13 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 
 		switch req.Method {
 		case "status":
-			res, err := d.rpcStatus(ctx)
+			var p struct {
+				Verbose bool `json:"verbose"`
+			}
+			if len(req.Params) > 0 {
+				_ = json.Unmarshal(req.Params, &p)
+			}
+			res, err := d.rpcStatus(ctx, p.Verbose)
 			if err != nil {
 				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
 			} else {
@@ -381,7 +417,7 @@ func (d *Daemon) serveSub(ctx context.Context, filter string, sinceSeq *int64, w
 	}
 }
 
-func (d *Daemon) rpcStatus(ctx context.Context) (*StatusResult, error) {
+func (d *Daemon) rpcStatus(ctx context.Context, verbose bool) (*StatusResult, error) {
 	master, _ := d.store.GetLease(ctx, "role/master")
 	agents, err := d.store.ListAgents(ctx)
 	if err != nil {
@@ -391,7 +427,7 @@ func (d *Daemon) rpcStatus(ctx context.Context) (*StatusResult, error) {
 	openO, _ := d.store.ListObligations(ctx, "open", "")
 	claimedO, _ := d.store.ListObligations(ctx, "claimed", "")
 	latestSeq, _ := d.store.LatestSeq(ctx)
-	return &StatusResult{
+	res := &StatusResult{
 		Adapters:           d.pool.AdapterStatuses(),
 		Instance:           d.cfg.Instance.Name,
 		Flatlined:          d.rec.IsFlatlined(),
@@ -401,7 +437,53 @@ func (d *Daemon) rpcStatus(ctx context.Context) (*StatusResult, error) {
 		OpenObligations:    append(openO, claimedO...),
 		PendingPermissions: d.pool.PermissionBroker().ListPending(),
 		LatestSeq:          latestSeq,
-	}, nil
+	}
+	if !verbose {
+		return res, nil
+	}
+	vs := &VerboseStatus{Agents: make(map[string]AgentVerboseStatus, len(agents))}
+	if info, err := os.Stat(d.paths.StateDB); err == nil {
+		vs.DatabaseBytes = info.Size()
+	}
+	for _, ag := range agents {
+		av := AgentVerboseStatus{
+			ReportedModel:  "unknown",
+			RemainingTurns: ag.MaxTurns - ag.TurnsUsed,
+		}
+		if av.RemainingTurns < 0 {
+			av.RemainingTurns = 0
+		}
+		if subs, err := d.store.ListSubscriptions(ctx, ag.ID); err == nil {
+			av.Subscriptions = subs
+		}
+		if waits, err := d.store.ListArmedWaits(ctx, ag.ID); err == nil {
+			av.ActiveWaits = waits
+		}
+		if turns, err := d.store.ListTurns(ctx, ag.ID, 1); err == nil && len(turns) > 0 {
+			t := turns[0]
+			seqs := t.TriggerSeqs
+			if len(seqs) > 32 {
+				seqs = seqs[len(seqs)-32:]
+			}
+			av.LastTurn = &StatusTurn{
+				ID:           t.ID,
+				Status:       t.Status,
+				WakeType:     t.WakeType,
+				WaitID:       t.WaitID,
+				TriggerSeqs:  seqs,
+				InheritedTTL: t.InheritedTTL,
+				InputTokens:  t.InputTokens,
+				CachedTokens: t.CachedTokens,
+				OutputTokens: t.OutputTokens,
+				StopReason:   t.StopReason,
+				StartedAt:    t.StartedAt,
+				EndedAt:      t.EndedAt,
+			}
+		}
+		vs.Agents[ag.ID] = av
+	}
+	res.Verbose = vs
+	return res, nil
 }
 
 func (d *Daemon) buildMasterHistory(ctx context.Context, sinceTurnID int64) ([]HistoryTurn, error) {

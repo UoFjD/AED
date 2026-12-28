@@ -91,6 +91,14 @@ func (c *Client) Status(ctx context.Context) (*StatusResult, error) {
 	return &res, nil
 }
 
+func (c *Client) StatusVerbose(ctx context.Context) (*StatusResult, error) {
+	var res StatusResult
+	if err := c.call("status", map[string]bool{"verbose": true}, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
 func (c *Client) Down(ctx context.Context) error {
 	return c.call("down", nil, nil)
 }

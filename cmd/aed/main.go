@@ -218,8 +218,18 @@ func cmdDown(args []string) error {
 
 func cmdStatus(args []string) error {
 	explicit := ""
-	if len(args) > 0 {
-		explicit = args[0]
+	verbose := false
+	for _, arg := range args {
+		switch {
+		case arg == "--verbose":
+			verbose = true
+		case strings.HasPrefix(arg, "-"):
+			return fmt.Errorf("unknown status option %q", arg)
+		case explicit == "":
+			explicit = arg
+		default:
+			return fmt.Errorf("usage: aed status [--verbose] [config.toml]")
+		}
 	}
 	_, cfg, paths, err := resolveConfigAndPaths(explicit)
 	if err != nil {
@@ -235,7 +245,12 @@ func cmdStatus(args []string) error {
 	}
 	defer cl.Close()
 
-	st, err := cl.Status(context.Background())
+	var st *daemon.StatusResult
+	if verbose {
+		st, err = cl.StatusVerbose(context.Background())
+	} else {
+		st, err = cl.Status(context.Background())
+	}
 	if err != nil {
 		return err
 	}
@@ -254,13 +269,17 @@ func cmdStatus(args []string) error {
 	}
 	_ = tw.Flush()
 
-	for _, ag := range st.Agents {
-		a := st.Adapters[ag.ID]
-		if a.RequestedModel != "" {
-			fmt.Printf("%s model requested=%q selection=%s\n", ag.ID, a.RequestedModel, a.Selection)
-		}
-		if a.Stderr != "" {
-			fmt.Printf("%s adapter stderr: %q\n", ag.ID, a.Stderr)
+	if verbose {
+		writeStatusVerbose(os.Stdout, st)
+	} else {
+		for _, ag := range st.Agents {
+			a := st.Adapters[ag.ID]
+			if a.RequestedModel != "" {
+				fmt.Printf("%s model requested=%q selection=%s\n", ag.ID, a.RequestedModel, a.Selection)
+			}
+			if a.Stderr != "" {
+				fmt.Printf("%s adapter stderr: %q\n", ag.ID, a.Stderr)
+			}
 		}
 	}
 	if len(st.Leases) > 0 {
