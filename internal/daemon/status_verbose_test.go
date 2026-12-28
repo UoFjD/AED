@@ -65,6 +65,10 @@ func TestStatusVerboseReportsWakeFactsBudgetsAndNoPayloads(t *testing.T) {
 		t.Fatalf("Dial: %v", err)
 	}
 	defer cl.Close()
+	// Keep the scheduler from claiming the synthetic pending turn during this status snapshot.
+	if err := cl.Flatline(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := cl.Pub(ctx, "bus/missed", `{"secret":"PAYLOAD-SECRET"}`); err != nil {
 		t.Fatalf("Pub: %v", err)
 	}
