@@ -578,7 +578,18 @@ func (p *Pool) RunTurn(ctx context.Context, in reconcile.TurnInput) (*reconcile.
 	rec := newTurnRecorder(p.store, in.TurnID, in.AgentID, agHost, proc.worktreePath)
 	rec.onTranscriptError = in.OnTranscriptError
 
+	p.mu.RLock()
+	diag := p.diagnostics[in.AgentID]
+	p.mu.RUnlock()
+	if diag != nil {
+		diag.beginPrompt(in.TurnID, time.Now().UnixMilli())
+		defer diag.endPrompt(in.TurnID)
+	}
+
 	proc.client.setUpdateHandler(func(raw json.RawMessage) {
+		if diag != nil {
+			diag.noteUpdate(in.TurnID, time.Now().UnixMilli())
+		}
 		if in.OnUpdate != nil {
 			var decoded any
 			if err := json.Unmarshal(raw, &decoded); err == nil {

@@ -131,6 +131,22 @@ func writeStatusVerbose(w io.Writer, st *daemon.StatusResult) {
 			}
 			fmt.Fprintf(w, "  last_turn: id=%d status=%s wake_type=%s wait_id=%s trigger_seqs=%v inherited_ttl=%d\n",
 				lt.ID, lt.Status, wakeType, waitID, lt.TriggerSeqs, lt.InheritedTTL)
+			if lt.Status == "running" {
+				turnElapsed := max(int64(0), now-lt.StartedAt)
+				line := fmt.Sprintf("  liveness: turn_id=%d turn_elapsed_ms=%d", lt.ID, turnElapsed)
+				if a.ActiveTurnID == lt.ID && a.PromptStartedAt > 0 {
+					promptElapsed := max(int64(0), now-a.PromptStartedAt)
+					line += fmt.Sprintf(" prompt_started_at=%d prompt_elapsed_ms=%d", a.PromptStartedAt, promptElapsed)
+					if a.LastUpdateAt > 0 {
+						line += fmt.Sprintf(" last_update_age_ms=%d", max(int64(0), now-a.LastUpdateAt))
+					} else {
+						line += " last_update_age_ms=none (no update yet)"
+					}
+				} else {
+					line += " (running with no matching active prompt)"
+				}
+				fmt.Fprintln(w, line)
+			}
 		}
 	}
 }
