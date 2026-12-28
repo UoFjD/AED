@@ -1,81 +1,46 @@
 package hub_test
 
 import (
-	"context"
+	"slices"
 	"testing"
 
-	"github.com/aed-runtime/aed/internal/config"
 	"github.com/aed-runtime/aed/internal/hub"
-	"github.com/aed-runtime/aed/internal/store"
 )
 
-func TestHubNotifyTopicMatchExcludesDollarRootWildcard(t *testing.T) {
-	ws := t.TempDir()
-	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	paths, err := config.ResolvePaths(ws)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.Open(paths.StateDB)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	cfg := &config.Config{
-		Instance: config.InstanceConfig{Name: "hub-topic-test", WorkspaceAbs: ws, MaxGroundingTTL: 8},
-		MQTT:     config.MQTTConfig{GroundingPrincipals: []string{"ext:*"}},
-	}
-	hb, err := hub.New(cfg, st, paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = hb.Close() })
-	ctx := context.Background()
-
-	rootCh, cancelRoot := hb.SubscribeEvents("#")
-	defer cancelRoot()
-	sysCh, cancelSys := hb.SubscribeEvents("$SYS/#")
-	defer cancelSys()
-	busCh, cancelBus := hb.SubscribeEvents("bus/#")
-	defer cancelBus()
-
-	// Deterministic order: excluded $-prefixed event first, ordinary marker last.
-	if _, err := hb.Ingress(ctx, hub.IngressRequest{
-		Topic: "$SYS/internal", Sender: "ext:test", PayloadJSON: `{"kind":"sys"}`,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	res, err := hb.Ingress(ctx, hub.IngressRequest{
-		Topic: "bus/marker", Sender: "ext:test", PayloadJSON: `{"kind":"marker"}`,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	topics := func(ch <-chan store.Event) []string {
-		var out []string
-		for {
-			select {
-			case ev := <-ch:
-				out = append(out, ev.Topic)
-			default:
-				return out
+func TestLiveAndHistoricalTopicFiltersAgree(t *testing.T) {
+	hb, st, _ := newTestHub(t, "")
+	topics := []string{"$SYS/state", "$private/value", "bus/marker"}
+	for filter, want := range map[string][]string{
+		"": topics, "#": topics[2:], "bus/#": topics[2:], "$SYS/#": topics[:1],
+	} {
+		t.Run(filter, func(t *testing.T) {
+			ctx := t.Context()
+			cursor, err := st.LatestSeq(ctx)
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-	}
-
-	if got := topics(rootCh); len(got) != 1 || got[0] != "bus/marker" {
-		t.Fatalf("root subscriber matched topics %v, want [bus/marker]", got)
-	}
-	if got := topics(sysCh); len(got) != 1 || got[0] != "$SYS/internal" {
-		t.Fatalf("explicit $SYS/# subscriber matched topics %v, want [$SYS/internal]", got)
-	}
-	if got := topics(busCh); len(got) != 1 || got[0] != "bus/marker" {
-		t.Fatalf("bus/# subscriber matched topics %v, want [bus/marker]", got)
-	}
-
-	// Ensure the ordinary marker was the persisted event returned by ingress.
-	if res.Event.Topic != "bus/marker" {
-		t.Fatalf("marker ingress event = %+v", res.Event)
+			ch, cancel := hb.SubscribeEvents(filter)
+			defer cancel()
+			for _, topic := range topics {
+				if _, err := hb.Ingress(ctx, hub.IngressRequest{Topic: topic, Sender: "ext:test", PayloadJSON: "{}"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Hub notifications are synchronous. Both paths must filter before delivery.
+			var live, history []string
+			for len(ch) > 0 {
+				live = append(live, (<-ch).Topic)
+			}
+			rows, err := st.ListEventsSince(ctx, filter, cursor, len(want))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, ev := range rows {
+				history = append(history, ev.Topic)
+			}
+			if !slices.Equal(live, want) || !slices.Equal(history, want) {
+				t.Fatalf("live=%v history=%v want=%v", live, history, want)
+			}
+		})
 	}
 }
