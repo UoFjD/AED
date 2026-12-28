@@ -1033,21 +1033,34 @@ func (s *Store) ListObligations(ctx context.Context, status, assignee string) ([
 	return out, rows.Err()
 }
 
-func (s *Store) CountOpenObligations(ctx context.Context) (int, []string, error) {
-	rows, err := s.rdb.QueryContext(ctx, `SELECT id FROM obligations WHERE status IN ('open', 'claimed') ORDER BY id ASC`)
+// DeadlockCandidates checks live waits and open work in one snapshot. With
+// waits elsewhere, only idle local assignees without a wait merit a warning.
+func (s *Store) DeadlockCandidates(ctx context.Context) (ids []string, hasWaits bool, total int, err error) {
+	rows, err := s.rdb.QueryContext(ctx, `
+		WITH waiting AS (
+			SELECT w.agent_id FROM waits w JOIN agents a ON a.id=w.agent_id
+			WHERE w.status='armed' AND a.state NOT IN ('fault','stopped')
+		)
+		SELECT o.id, EXISTS(SELECT 1 FROM waiting),
+		       COALESCE(a.state='idle',0) AND o.assignee NOT IN (SELECT agent_id FROM waiting)
+		FROM obligations o LEFT JOIN agents a ON a.id=o.assignee
+		WHERE o.status IN ('open','claimed') ORDER BY o.id`)
 	if err != nil {
-		return 0, nil, err
+		return nil, false, 0, err
 	}
 	defer rows.Close()
-	var ids []string
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
-			return 0, nil, err
+		var stalled bool
+		if err := rows.Scan(&id, &hasWaits, &stalled); err != nil {
+			return nil, false, 0, err
 		}
-		ids = append(ids, id)
+		total++
+		if !hasWaits || stalled {
+			ids = append(ids, id)
+		}
 	}
-	return len(ids), ids, rows.Err()
+	return ids, hasWaits, total, rows.Err()
 }
 
 // --- Leases ---
