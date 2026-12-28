@@ -2,7 +2,7 @@
 // Flags:
 //
 //	-acp-mcp          advertise mcpCapabilities.acp=true (otherwise uses stdio mcpServers)
-//	-scenario=<name>  scripted behavior: echo | worker_obl | master_inspect | perm_test | crash_once
+//	-scenario=<name>  scripted behavior: echo | worker_obl | master_inspect | perm_test | block_once
 package main
 
 import (
@@ -31,9 +31,10 @@ type rpcMsg struct {
 }
 
 var (
-	flagACPMCP    = flag.Bool("acp-mcp", false, "advertise mcpCapabilities.acp=true")
-	flagScenario  = flag.String("scenario", "echo", "behavior scenario")
-	flagCrashFile = flag.String("crash-marker", "", "if non-empty and missing, create it and exit(1) on first prompt")
+	flagACPMCP      = flag.Bool("acp-mcp", false, "advertise mcpCapabilities.acp=true")
+	flagScenario    = flag.String("scenario", "echo", "behavior scenario")
+	flagCrashFile   = flag.String("crash-marker", "", "if non-empty and missing, create it and exit(1) on first prompt")
+	flagBlockMarker = flag.String("block-marker", "", "scenario block_once creates this marker and holds the first prompt until terminated")
 )
 
 type mockAgent struct {
@@ -316,6 +317,25 @@ func (m *mockAgent) handlePrompt(prompt string) string {
 		m.emitUpdate(map[string]any{
 			"sessionUpdate": "agent_message_chunk",
 			"content":       map[string]any{"type": "text", "text": fmt.Sprintf("verified=%v", found)},
+		})
+		return "end_turn"
+
+	case "block_once":
+		blocked := false
+		if *flagBlockMarker != "" {
+			f, err := os.OpenFile(*flagBlockMarker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err == nil {
+				_ = f.Close()
+				blocked = true
+			}
+		}
+		if blocked {
+			// Keep the turn running until the host terminates this mock process.
+			select {}
+		}
+		m.emitUpdate(map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": "blocked-once:ok"},
 		})
 		return "end_turn"
 
