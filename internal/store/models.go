@@ -136,6 +136,7 @@ type Turn struct {
 }
 
 type WakeCommitParams struct {
+	MaxTotalTurns  int
 	ExpectedWatch  *WatchState
 	AgentID        string
 	TriggerSeqs    []int64

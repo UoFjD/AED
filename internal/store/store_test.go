@@ -290,3 +290,38 @@ func TestRecoverLeaseAfterCrashBetweenEndAndRelease(t *testing.T) {
 		t.Errorf("lost master: %+v %v", m, err)
 	}
 }
+
+func TestLastInstanceTurnOnlyReservedOnce(t *testing.T) {
+	st := openTestStore(t)
+	ctx := t.Context()
+	for _, id := range []string{"a", "b"} {
+		if err := st.UpsertAgent(ctx, store.Agent{ID: id, State: "idle", MaxTurns: 10}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.CheckTurnLimit(ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Both dispatchers saw one free slot. Only the transaction can reserve it.
+	results := make(chan error, 2)
+	for _, id := range []string{"a", "b"} {
+		go func() {
+			_, err := st.CommitWakeTurn(ctx, store.WakeCommitParams{AgentID: id, MaxTotalTurns: 1, AdvanceWakeSeq: 7})
+			results <- err
+		}()
+	}
+	a, b := <-results, <-results
+	if (a == nil) == (b == nil) {
+		t.Fatalf("expected one refusal, got %v and %v", a, b)
+	}
+	turns, err := st.ListPendingTurns(ctx, "")
+	if err != nil || len(turns) != 1 {
+		t.Fatalf("turns=%v err=%v", turns, err)
+	}
+	for _, id := range []string{"a", "b"} {
+		ag, err := st.GetAgent(ctx, id)
+		if err != nil || (ag.LastWakeEvalSeq == 7) != (turns[0].AgentID == id) {
+			t.Fatalf("wrong cursor for %s: %+v %v", id, ag, err)
+		}
+	}
+}

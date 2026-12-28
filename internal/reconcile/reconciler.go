@@ -92,7 +92,6 @@ type Reconciler struct {
 	trigger chan struct{}
 	wg      sync.WaitGroup
 
-	createMu           sync.Mutex // serializes total-turn quota checks with new turn commits
 	mu                 sync.Mutex
 	flatlined          bool
 	activeTurns        map[string]*activeTurnState
@@ -328,44 +327,14 @@ const (
 	launchRejected
 )
 
-func (r *Reconciler) maxConcurrentTurns() int {
-	if r.cfg == nil {
-		return 0
-	}
-	return r.cfg.Instance.MaxConcurrentTurns
-}
-
 func (r *Reconciler) hasConcurrentCapacityLocked() bool {
-	limit := r.maxConcurrentTurns()
+	limit := r.cfg.Instance.MaxConcurrentTurns
 	return limit <= 0 || len(r.activeTurns) < limit
 }
 
-func (r *Reconciler) totalTurnsExhausted(ctx context.Context) (bool, error) {
-	if r.cfg == nil || r.cfg.Instance.MaxTotalTurns <= 0 {
-		return false, nil
-	}
-	n, err := r.store.CountTurns(ctx)
-	if err != nil {
-		return false, err
-	}
-	return n >= r.cfg.Instance.MaxTotalTurns, nil
-}
-
-func (r *Reconciler) totalTurnsExhaustedError() error {
-	limit := 0
-	if r.cfg != nil {
-		limit = r.cfg.Instance.MaxTotalTurns
-	}
-	return fmt.Errorf("human prompt refused: instance max_total_turns=%d reached (turn budget exhausted)", limit)
-}
-
 func (r *Reconciler) QueueHumanPrompt(ctx context.Context, text string, onUpdate func(any)) (*TurnOutput, error) {
-	exhausted, err := r.totalTurnsExhausted(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("check total turn limit: %w", err)
-	}
-	if exhausted {
-		return nil, r.totalTurnsExhaustedError()
+	if err := r.store.CheckTurnLimit(ctx, r.cfg.Instance.MaxTotalTurns); err != nil {
+		return nil, err
 	}
 	payload, _ := json.Marshal(map[string]string{"prompt": text})
 	res, err := r.hub.Ingress(ctx, hub.IngressRequest{
@@ -505,6 +474,10 @@ func (r *Reconciler) reconcileOnce() {
 		}
 	}
 
+	limitErr := r.store.CheckTurnLimit(ctx, r.cfg.Instance.MaxTotalTurns)
+	if limitErr != nil {
+		r.failQueuedHumanPrompts(limitErr)
+	}
 	anyRunning := false
 	for _, ag := range agents {
 		if ag.State == "stopped" || ag.State == "fault" {
@@ -534,6 +507,10 @@ func (r *Reconciler) reconcileOnce() {
 			if r.dispatchExistingTurn(ag, &pending[0], nil) {
 				anyRunning = true
 			}
+			continue
+		}
+
+		if limitErr != nil {
 			continue
 		}
 
@@ -946,23 +923,6 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) launchResult {
 	ctx := r.baseCtx
 	ag := cand.agent
 
-	r.createMu.Lock()
-	defer r.createMu.Unlock()
-
-	exhausted, err := r.totalTurnsExhausted(ctx)
-	if err != nil {
-		if cand.humanReq != nil {
-			cand.humanReq.done <- humanPromptResp{err: fmt.Errorf("check total turn limit: %w", err)}
-		}
-		return launchRejected
-	}
-	if exhausted {
-		if cand.humanReq != nil {
-			cand.humanReq.done <- humanPromptResp{err: r.totalTurnsExhaustedError()}
-		}
-		return launchRejected
-	}
-
 	// Cancel deadlock timer while any turn is active
 	r.mu.Lock()
 	if r.flatlined {
@@ -1054,6 +1014,7 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) launchResult {
 
 	// Single atomic SQLite transaction: wait trigger + wake_delivered + cursor advance + pending turn row
 	turn, err := r.store.CommitWakeTurn(ctx, store.WakeCommitParams{
+		MaxTotalTurns:  r.cfg.Instance.MaxTotalTurns,
 		AgentID:        ag.ID,
 		TriggerSeqs:    trigSeqs,
 		InheritedTTL:   inheritedTTL,

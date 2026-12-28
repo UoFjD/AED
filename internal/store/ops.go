@@ -1366,6 +1366,11 @@ func (s *Store) CommitWakeTurn(ctx context.Context, p WakeCommitParams) (*Turn, 
 	}
 	defer tx.Rollback()
 
+	// Reserve under the existing writer lock. Concurrent debounce callbacks
+	// may have passed the advisory check on the same tick.
+	if err := checkTurnLimit(ctx, tx, p.MaxTotalTurns); err != nil {
+		return nil, err
+	}
 	// Changes between evaluation and commit invalidate this candidate.
 	// Leave its events and cursor untouched for the next reconciliation.
 	if p.ExpectedWatch != nil {
@@ -1463,10 +1468,22 @@ func (s *Store) MarkTurnRunning(ctx context.Context, turnID int64, gitStart *Git
 	return err
 }
 
-func (s *Store) CountTurns(ctx context.Context) (int, error) {
+func checkTurnLimit(ctx context.Context, q sqlQueryer, limit int) error {
+	if limit <= 0 {
+		return nil
+	}
 	var n int
-	err := s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM turns`).Scan(&n)
-	return n, err
+	if err := q.QueryRowContext(ctx, "SELECT COUNT(*) FROM turns").Scan(&n); err != nil {
+		return err
+	}
+	if n >= limit {
+		return fmt.Errorf("turn refused: instance max_total_turns=%d reached", limit)
+	}
+	return nil
+}
+
+func (s *Store) CheckTurnLimit(ctx context.Context, limit int) error {
+	return checkTurnLimit(ctx, s.rdb, limit)
 }
 
 func (s *Store) ListPendingTurns(ctx context.Context, agentID string) ([]Turn, error) {
