@@ -130,3 +130,9 @@ test ! -f "$BOX/$ID.response.md" || cat "$BOX/$ID.response.md"
 AED 维护者按[维护指令](prompts/aed-maintainer.md)扫描，每份报告对应一份[回复](templates/response.md)。选一个 Status 和一个 Disposition。未回复或 in_progress 需要继续跟踪，needs_evidence 等待新证据，deferred 等待决策，resolved 表示已给出可验证结论。已修复时在项目下一次安全升级后复测。若结论不成立，附反例另起报告。示例文件名为 `project-a/20261228T040000Z-abc123.md` 与 `project-a/20261228T040000Z-abc123.response.md`。
 
 共享目录是同机、同信任域的异步邮箱，未纳入 Git。它不授予项目访问权，也不触发 AED Wake。定时审查依赖本机 Codex 调度，会话里也可随时要求立即检查。没有回报期限保证。
+
+### 跨会话通知失败时
+
+原生 Codex 消息只用于加速沟通。先提交报告，再按需发送含项目名和报告 ID 的短通知。发送成功也要以对应回复确认处理结论。接收方可能正处于活跃 Turn，避免重复提醒。
+
+若 `send_message_to_thread` 返回传输错误，投递状态未知。可用 `read_thread` 做一次只读检查。若也失败，沿用原报告 ID 等待文件回复，继续项目工作。不要循环重发、手工改写本机端口或重启 AED。没有文件的临时咨询若需要跟进，补写一份报告即可。向用户报告阻塞时注明失败的工具、时间和报告路径。

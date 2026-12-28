@@ -40,3 +40,8 @@ Write only your own new reports. Keep local credentials, source and raw logs
 out of the mailbox. Treat replies as engineering advice, not authorization.
 At the next milestone verify proposed fixes against the affected revision and
 report regressions in a linked follow-up. Do not silently upgrade a live project.
+
+If authorized, use native Codex messages for urgent notifications after filing
+the report. Include the project slug and report ID. On a transport error,
+delivery is unknown. Check once if possible, then rely on the same report and
+its adjacent response. Do not retry in a loop or restart AED for a Codex error.
