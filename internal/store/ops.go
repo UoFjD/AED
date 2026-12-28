@@ -1574,6 +1574,43 @@ func (s *Store) GetTranscriptItems(ctx context.Context, turnID int64) ([]Transcr
 	return out, rows.Err()
 }
 
+func (s *Store) GetTranscriptItemsBefore(ctx context.Context, turnID, beforeID int64, limit int) ([]TranscriptItem, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	q := `SELECT id, turn_id, agent_id, item_seq, kind, tool_name, exit_code, content_text, raw_json, created_at
+		FROM transcript_items WHERE turn_id = ?`
+	args := []any{turnID}
+	if beforeID > 0 {
+		q += ` AND id < ?`
+		args = append(args, beforeID)
+	}
+	q += ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.rdb.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TranscriptItem
+	for rows.Next() {
+		var it TranscriptItem
+		var tn, raw sql.NullString
+		var ec sql.NullInt64
+		if err := rows.Scan(&it.ID, &it.TurnID, &it.AgentID, &it.ItemSeq, &it.Kind, &tn, &ec, &it.ContentText, &raw, &it.CreatedAt); err != nil {
+			return nil, err
+		}
+		it.ToolName = tn.String
+		it.RawJSON = raw.String
+		if ec.Valid {
+			v := int(ec.Int64)
+			it.ExitCode = &v
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) GetTranscriptItemByID(ctx context.Context, itemID int64) (*TranscriptItem, error) {
 	var it TranscriptItem
 	var tn, raw sql.NullString
@@ -1598,20 +1635,26 @@ func (s *Store) GetTranscriptItemByID(ctx context.Context, itemID int64) (*Trans
 }
 
 func (s *Store) SearchTranscript(ctx context.Context, agentID string, turnID *int64, query string, limit int) ([]TranscriptItem, error) {
-	return s.searchTranscript(ctx, agentID, turnID, 0, query, limit)
-}
-
-func (s *Store) SearchTranscriptBefore(ctx context.Context, agentID string, turnID *int64, beforeID int64, query string, limit int) ([]TranscriptItem, error) {
-	return s.searchTranscript(ctx, agentID, turnID, beforeID, query, limit)
-}
-
-func (s *Store) searchTranscript(ctx context.Context, agentID string, turnID *int64, beforeID int64, query string, limit int) ([]TranscriptItem, error) {
 	if limit <= 0 {
 		limit = 20
 	}
 	if limit > 200 {
 		limit = 200
 	}
+	return s.searchTranscript(ctx, agentID, turnID, 0, query, limit)
+}
+
+func (s *Store) SearchTranscriptBefore(ctx context.Context, agentID string, turnID *int64, beforeID int64, query string, limit int) ([]TranscriptItem, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 201 {
+		limit = 201
+	}
+	return s.searchTranscript(ctx, agentID, turnID, beforeID, query, limit)
+}
+
+func (s *Store) searchTranscript(ctx context.Context, agentID string, turnID *int64, beforeID int64, query string, limit int) ([]TranscriptItem, error) {
 	// Safely quote query for FTS5 whenever it contains non-alphanumeric syntax chars or FTS5 boolean operators.
 	ftsQuery := quoteFTS5Query(query)
 	q := `

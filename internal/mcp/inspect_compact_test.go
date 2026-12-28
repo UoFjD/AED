@@ -158,6 +158,183 @@ func TestInspectCompactTranscriptDefaultsAreBoundedAndPageable(t *testing.T) {
 	}
 }
 
+func TestInspectTranscriptPagingRecoversAllWithLimitLookahead(t *testing.T) {
+	ctx := t.Context()
+	srv, st, _, _, _, _ := setupMCP(t)
+	const total = 41
+	var turnIDs []int64
+	for i := 0; i < total; i++ {
+		turn, err := st.StartTurn(ctx, "worker", nil, 8, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		turnIDs = append(turnIDs, turn.ID)
+	}
+	targetTurn := turnIDs[len(turnIDs)-1]
+	var itemIDs []int64
+	for i := 0; i < total; i++ {
+		id, err := st.AppendTranscript(ctx, store.TranscriptItem{
+			TurnID: targetTurn, AgentID: "worker", ItemSeq: i + 1, Kind: "tool_result",
+			ToolName: "bash", ContentText: fmt.Sprintf("needle item %d", i),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		itemIDs = append(itemIDs, id)
+	}
+
+	walk := func(base map[string]any, key string) map[int64]int {
+		t.Helper()
+		const limit = 5
+		counts := map[int64]int{}
+		before := int64(0)
+		for pageNum := 0; pageNum < 20; pageNum++ {
+			args := map[string]any{"limit": limit}
+			for k, v := range base {
+				args[k] = v
+			}
+			uri := base["uri"].(string)
+			if before > 0 {
+				uri += "?before_id=" + jsonNumber(before)
+			}
+			args["uri"] = uri
+			res, err := callJSON(t, srv, "arch", "aed_inspect", args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded, _ := json.Marshal(res)
+			if len(encoded) > 8192 {
+				t.Fatalf("%s page exceeded budget: %d", key, len(encoded))
+			}
+			page := res.(map[string]any)
+			var pageIDs []int64
+			switch key {
+			case "items":
+				for _, it := range page[key].([]store.TranscriptItem) {
+					pageIDs = append(pageIDs, it.ID)
+				}
+			case "matches":
+				for _, it := range page[key].([]store.TranscriptItem) {
+					pageIDs = append(pageIDs, it.ID)
+				}
+			case "turns":
+				for _, tu := range page[key].([]store.Turn) {
+					pageIDs = append(pageIDs, tu.ID)
+				}
+			}
+			if len(pageIDs) == 0 || len(pageIDs) > limit {
+				t.Fatalf("%s page returned %d ids, limit %d", key, len(pageIDs), limit)
+			}
+			for _, id := range pageIDs {
+				counts[id]++
+			}
+			if page["has_more"] != true {
+				return counts
+			}
+			next, ok := page["next_before_id"].(int64)
+			if !ok || next <= 0 {
+				t.Fatalf("%s page missing next_before_id: %#v", key, page["next_before_id"])
+			}
+			before = next
+		}
+		t.Fatalf("%s paging did not terminate", key)
+		return counts
+	}
+
+	checkAll := func(name string, counts map[int64]int, want []int64) {
+		t.Helper()
+		if len(counts) != len(want) {
+			t.Fatalf("%s recovered %d ids, want %d", name, len(counts), len(want))
+		}
+		for _, id := range want {
+			if counts[id] != 1 {
+				t.Fatalf("%s id %d seen %d times", name, id, counts[id])
+			}
+		}
+	}
+	turnURI := "aed://transcript/worker/turn/" + jsonNumber(targetTurn)
+	checkAll("items", walk(map[string]any{"uri": turnURI}, "items"), itemIDs)
+	checkAll("matches", walk(map[string]any{"uri": turnURI, "query": "needle"}, "matches"), itemIDs)
+	checkAll("turns", walk(map[string]any{"uri": "aed://transcript/worker"}, "turns"), turnIDs)
+}
+
+func TestInspectTranscriptBoundsLargeTurnMetadata(t *testing.T) {
+	ctx := t.Context()
+	srv, st, _, _, _, _ := setupMCP(t)
+	triggers := make([]int64, 3500)
+	for i := range triggers {
+		triggers[i] = int64(i + 1)
+	}
+	longCwd := "/tmp/" + strings.Repeat("a", 1000)
+	turn, err := st.StartTurn(ctx, "worker", triggers, 8, &store.GitAnchor{
+		Host: "local", Cwd: longCwd, Branch: "aed/worker", HeadSHA: "abc123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var itemIDs []int64
+	for i := 0; i < 2; i++ {
+		id, err := st.AppendTranscript(ctx, store.TranscriptItem{
+			TurnID: turn.ID, AgentID: "worker", ItemSeq: i + 1, Kind: "tool_result",
+			ContentText: fmt.Sprintf("evidence-%d %s", i, strings.Repeat("z", 1000)),
+			RawJSON:     `{"raw":"full"}`,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		itemIDs = append(itemIDs, id)
+	}
+	uri := "aed://transcript/worker/turn/" + jsonNumber(turn.ID)
+
+	detail, err := callJSON(t, srv, "arch", "aed_inspect", map[string]any{"uri": uri})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ := json.Marshal(detail)
+	if len(encoded) > 8192 {
+		t.Fatalf("turn detail with large metadata = %d bytes", len(encoded))
+	}
+	detailMap := detail.(map[string]any)
+	previewTurn := detailMap["turn"].(*store.Turn)
+	if previewTurn.ID != turn.ID || len(previewTurn.TriggerSeqs) > 32 {
+		t.Fatalf("unexpected turn preview: id=%d triggers=%d", previewTurn.ID, len(previewTurn.TriggerSeqs))
+	}
+	if previewTurn.GitStart == nil || len(previewTurn.GitStart.Cwd) > 300 {
+		t.Fatalf("anchor was not bounded: %+v", previewTurn.GitStart)
+	}
+	items := detailMap["items"].([]store.TranscriptItem)
+	if len(items) != len(itemIDs) || items[0].ID != itemIDs[0] || items[1].ID != itemIDs[1] {
+		t.Fatalf("turn detail lost item ids: %+v", items)
+	}
+
+	overview, err := callJSON(t, srv, "arch", "aed_inspect", map[string]any{"uri": "aed://transcript/worker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ = json.Marshal(overview)
+	if len(encoded) > 8192 {
+		t.Fatalf("turn overview with large metadata = %d bytes", len(encoded))
+	}
+	turns := overview.(map[string]any)["turns"].([]store.Turn)
+	if len(turns) != 1 || turns[0].ID != turn.ID {
+		t.Fatalf("overview lost turn id: %+v", turns)
+	}
+
+	full, err := callJSON(t, srv, "arch", "aed_inspect", map[string]any{"uri": uri + "?full=true"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullMap := full.(map[string]any)
+	fullTurn := fullMap["turn"].(*store.Turn)
+	if len(fullTurn.TriggerSeqs) != len(triggers) || fullTurn.GitStart == nil || fullTurn.GitStart.Cwd != longCwd {
+		t.Fatalf("full=true lost turn metadata: triggers=%d", len(fullTurn.TriggerSeqs))
+	}
+	fullItems := fullMap["items"].([]store.TranscriptItem)
+	if len(fullItems) != 2 || fullItems[0].RawJSON == "" || len(fullItems[0].ContentText) < 1000 {
+		t.Fatalf("full=true lost transcript items: %+v", fullItems)
+	}
+}
+
 func TestInspectTranscriptSearchUsesBoundedSnippets(t *testing.T) {
 	ctx := t.Context()
 	srv, st, _, _, _, _ := setupMCP(t)
