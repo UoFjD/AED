@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -114,16 +116,18 @@ func (h *Hub) Token() string { return h.token }
 
 func (h *Hub) Start(ctx context.Context) error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.started {
+		h.mu.Unlock()
 		return nil
 	}
 	if h.cfg.MQTT.UnixSocket {
 		ul, err := newUnixMQTTListener(h.paths.MQTTSock)
 		if err != nil {
+			h.mu.Unlock()
 			return err
 		}
 		if err := h.broker.AddListener(ul); err != nil {
+			h.mu.Unlock()
 			return fmt.Errorf("add unix mqtt listener: %w", err)
 		}
 	}
@@ -133,14 +137,83 @@ func (h *Hub) Start(ctx context.Context) error {
 			Address: h.cfg.MQTT.TCPListen,
 		})
 		if err := h.broker.AddListener(tl); err != nil {
+			h.mu.Unlock()
 			return fmt.Errorf("add tcp mqtt listener: %w", err)
 		}
 	}
 	if err := h.broker.Serve(); err != nil {
+		h.mu.Unlock()
 		return fmt.Errorf("serve mqtt: %w", err)
 	}
 	h.inlineCl = h.broker.NewClient(nil, "inline", "aed-kernel-inline", true)
 	h.started = true
+	h.mu.Unlock()
+
+	if err := h.restoreRetained(ctx); err != nil {
+		h.mu.Lock()
+		h.started = false
+		h.mu.Unlock()
+		_ = h.broker.Close()
+		return err
+	}
+	return nil
+}
+
+func (h *Hub) restoreRetained(ctx context.Context) error {
+	slots, err := h.store.ListSlots(ctx)
+	if err != nil {
+		return fmt.Errorf("restore retained slots: %w", err)
+	}
+	for _, sl := range slots {
+		topic := "sys/slot/" + sl.Key
+		payload, err := json.Marshal(sl)
+		if err != nil {
+			log.Printf("hub: retained snapshot encode failed topic=%q error=%v", topic, err)
+			continue
+		}
+		if err := h.PublishRetained(topic, payload); err != nil {
+			log.Printf("hub: mqtt retained broadcast failed topic=%q error=%v", topic, err)
+		}
+	}
+
+	lease, err := h.store.GetLease(ctx, "role/master")
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("restore retained master: %w", err)
+	}
+	if err == nil && lease.Holder != "" {
+		payload, _ := json.Marshal(map[string]any{"holder": lease.Holder, "epoch": lease.Epoch})
+		if err := h.PublishRetained("sys/instance/master", payload); err != nil {
+			log.Printf("hub: mqtt retained broadcast failed topic=%q error=%v", "sys/instance/master", err)
+		}
+	}
+
+	agents, err := h.store.ListAgents(ctx)
+	if err != nil {
+		return fmt.Errorf("restore retained agents: %w", err)
+	}
+	for _, ag := range agents {
+		turns, err := h.store.ListTurns(ctx, ag.ID, 1)
+		if err != nil {
+			return fmt.Errorf("restore retained agent %q turns: %w", ag.ID, err)
+		}
+		var turnID int64
+		if len(turns) > 0 {
+			turnID = turns[0].ID
+		}
+		payload, err := json.Marshal(map[string]any{
+			"agent":              ag.ID,
+			"state":              ag.State,
+			"turn_id":            turnID,
+			"context_tokens_est": ag.ContextTokensEst,
+		})
+		if err != nil {
+			log.Printf("hub: retained snapshot encode failed topic=%q error=%v", "sys/agent/"+ag.ID+"/state", err)
+			continue
+		}
+		if err := h.PublishStateRetained(ag.ID, payload); err != nil {
+			log.Printf("hub: mqtt retained broadcast failed topic=%q error=%v", "sys/agent/"+ag.ID+"/state", err)
+		}
+	}
 	return nil
 }
 
@@ -273,10 +346,14 @@ func (h *Hub) finishIngress(ev store.Event, req IngressRequest, forwardMasterTop
 	}
 
 	if !skipOriginalBrokerBroadcast {
-		_ = h.inject(ev.Topic, wire, req.Retain, userProps)
+		if err := h.inject(ev.Topic, wire, req.Retain, userProps); err != nil {
+			log.Printf("hub: mqtt broadcast failed seq=%d topic=%q error=%v", ev.Seq, ev.Topic, err)
+		}
 	}
 	if forwardMasterTopic != "" && forwardMasterTopic != ev.Topic {
-		_ = h.inject(forwardMasterTopic, wire, false, userProps)
+		if err := h.inject(forwardMasterTopic, wire, false, userProps); err != nil {
+			log.Printf("hub: mqtt broadcast failed seq=%d topic=%q error=%v", ev.Seq, forwardMasterTopic, err)
+		}
 	}
 
 	h.notify(ev)
