@@ -90,19 +90,12 @@ func SSHCommandOptions(callerArgs []string, extra ...string) []string {
 	return out
 }
 
-func withDefaultDeadline(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= timeout {
-		return ctx, func() {}
-	}
-	return context.WithTimeout(ctx, timeout)
-}
-
 func runGit(ctx context.Context, runner Runner, host, worktreePath string, sshArgs []string, gitArgs ...string) (string, error) {
 	if host == "" || host == "local" {
 		args := append([]string{"-C", worktreePath}, gitArgs...)
 		return runner.Run(ctx, "", "git", args...)
 	}
-	ctx, cancel := withDefaultDeadline(ctx, defaultRemoteGitTimeout)
+	ctx, cancel := context.WithTimeout(ctx, defaultRemoteGitTimeout)
 	defer cancel()
 	target := strings.TrimPrefix(host, "ssh://")
 	var quoted []string

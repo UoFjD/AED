@@ -297,31 +297,10 @@ func masterEligibilityError(masterID string, agents []store.Agent) error {
 	return fmt.Errorf("no eligible master (master %q not found)", masterID)
 }
 
-func (r *Reconciler) currentMasterEligibilityError(ctx context.Context) error {
-	lease, err := r.store.GetLease(ctx, "role/master")
-	if err != nil {
-		if err == store.ErrNotFound {
-			return fmt.Errorf("human prompt rejected: no eligible master (role/master lease not found)")
-		}
-		return fmt.Errorf("human prompt rejected: no eligible master (read role/master: %w)", err)
-	}
-	agents, err := r.store.ListAgents(ctx)
-	if err != nil {
-		return fmt.Errorf("human prompt rejected: no eligible master (list agents: %w)", err)
-	}
-	if err := masterEligibilityError(lease.Holder, agents); err != nil {
-		return fmt.Errorf("human prompt rejected: %w", err)
-	}
-	return nil
-}
-
 func (r *Reconciler) failQueuedHumanPrompts(err error) {
 	r.mu.Lock()
 	reqs := r.humanQueue
 	r.humanQueue = nil
-	for _, req := range reqs {
-		req.cancelled = true
-	}
 	r.mu.Unlock()
 	for _, req := range reqs {
 		req.done <- humanPromptResp{err: err}
@@ -348,16 +327,6 @@ func (r *Reconciler) QueueHumanPrompt(ctx context.Context, text string, onUpdate
 		PayloadJSON: string(payload),
 	})
 	if err != nil {
-		return nil, err
-	}
-
-	r.mu.Lock()
-	flatlined := r.flatlined
-	r.mu.Unlock()
-	if flatlined {
-		return nil, fmt.Errorf("human prompt rejected: instance is flatlined")
-	}
-	if err := r.currentMasterEligibilityError(ctx); err != nil {
 		return nil, err
 	}
 
@@ -940,6 +909,10 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) {
 		return
 	}
 	if _, running := r.activeTurns[ag.ID]; running {
+		// A debounce callback can win the slot after the queue was popped.
+		if cand.humanReq != nil {
+			r.humanQueue = append([]*humanPromptReq{cand.humanReq}, r.humanQueue...)
+		}
 		r.mu.Unlock()
 		return
 	}
