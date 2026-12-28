@@ -106,20 +106,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.hub = hb
 	defer hb.Close()
 
-	// 5. Ensure role/master lease exists
-	masterLease, err := st.GetLease(runCtx, "role/master")
-	if err != nil || masterLease.Holder == "" {
-		masterLease, err = st.ForceSetMaster(runCtx, d.cfg.Instance.InitialMaster)
-		if err != nil {
-			return err
-		}
-		d.recordMasterPivot(runCtx, "", masterLease.Holder, masterLease.Epoch)
-	}
-	if snap, err := json.Marshal(map[string]any{"holder": masterLease.Holder, "epoch": masterLease.Epoch}); err == nil {
-		_ = hb.PublishRetained("sys/instance/master", snap)
-	}
-
-	// 6. Wire Pool, Reconciler, MCP Server
+	// 5. Wire Pool, Reconciler, MCP Server
 	d.mcpSrv = mcp.New(d.cfg, st, hb, nil, nil)
 	d.pool = harness.NewPool(d.cfg, st, hb, d.paths, d.mcpSrv, d.aedBinPath)
 	gitSampler := func(gctx context.Context, ag store.Agent) (*store.GitAnchor, error) {
@@ -137,7 +124,26 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.rec.SetOnAgentExpired(d.pool.HandleAgentExpired)
 	d.pool.SetPermissionForwarder(d.broadcastPermissionRequest)
 
-	// 7. Open worker-only mcp.sock BEFORE starting autostart agents so mcp-stdio children can connect immediately (P0-4)
+	// 6. Suspend persisted agents that have no runtime config (such as dynamic
+	// spawned children from a previous instance) before scheduling or master checks.
+	if err := d.suspendUnconfiguredAgents(runCtx); err != nil {
+		return err
+	}
+
+	// 7. Ensure role/master lease exists
+	masterLease, err := st.GetLease(runCtx, "role/master")
+	if err != nil || masterLease.Holder == "" {
+		masterLease, err = st.ForceSetMaster(runCtx, d.cfg.Instance.InitialMaster)
+		if err != nil {
+			return err
+		}
+		d.recordMasterPivot(runCtx, "", masterLease.Holder, masterLease.Epoch)
+	}
+	if snap, err := json.Marshal(map[string]any{"holder": masterLease.Holder, "epoch": masterLease.Epoch}); err == nil {
+		_ = hb.PublishRetained("sys/instance/master", snap)
+	}
+
+	// 8. Open worker-only mcp.sock BEFORE starting autostart agents so mcp-stdio children can connect immediately (P0-4)
 	_ = os.Remove(d.paths.MCPSock)
 	mcpLn, err := net.Listen("unix", d.paths.MCPSock)
 	if err != nil {
@@ -170,7 +176,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	acceptLoop(mcpLn, true)
 
-	// 8. Register all configured static agents & start autostart=true agents (dock at Idle, 0 tokens)
+	// 9. Register all configured static agents & start autostart=true agents (dock at Idle, 0 tokens)
 	for id, ac := range d.cfg.Agents {
 		wtPath := d.cfg.Instance.WorkspaceAbs
 		if ac.Host != "" && ac.Host != "local" {
@@ -208,13 +214,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	startWG.Wait()
 
-	// 9. Start wake reconciler
+	// 10. Start wake reconciler
 	if err := d.rec.Start(runCtx); err != nil {
 		_ = d.pool.StopAll(context.Background())
 		return err
 	}
 
-	// 10. Open control-plane run.sock LAST so daemon.IsRunning() becomes true only once all autostart agents are ready
+	// 11. Open control-plane run.sock LAST so daemon.IsRunning() becomes true only once all autostart agents are ready
 	_ = os.Remove(d.paths.RunSock)
 	ln, err := net.Listen("unix", d.paths.RunSock)
 	if err != nil {
@@ -236,6 +242,48 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.rec.Stop()
 	_ = d.pool.StopAll(context.Background())
 	acceptWG.Wait()
+	return nil
+}
+
+func (d *Daemon) suspendUnconfiguredAgents(ctx context.Context) error {
+	agents, err := d.store.ListAgents(ctx)
+	if err != nil {
+		return err
+	}
+	for _, ag := range agents {
+		if _, configured := d.cfg.Agents[ag.ID]; configured {
+			continue
+		}
+		refunded := 0
+		if ag.ParentID != "" && ag.MaxTurns > ag.TurnsUsed {
+			refunded = ag.MaxTurns - ag.TurnsUsed
+		}
+		d.pool.HandleAgentExpired(ctx, ag)
+		reason := "missing runtime config on startup"
+		payload, _ := json.Marshal(map[string]any{
+			"agent":          ag.ID,
+			"parent_id":      ag.ParentID,
+			"state":          "stopped",
+			"reason":         reason,
+			"worktree_path":  ag.WorktreePath,
+			"refunded_turns": refunded,
+		})
+		ttl0 := 0
+		if _, err := d.hub.Ingress(ctx, hub.IngressRequest{
+			Topic:        "sys/agent/" + ag.ID + "/suspended",
+			Sender:       "sys:kernel",
+			GroundingTTL: &ttl0,
+			PayloadJSON:  string(payload),
+		}); err != nil {
+			return fmt.Errorf("record startup diagnostic for %s: %w", ag.ID, err)
+		}
+		statePayload, _ := json.Marshal(map[string]any{
+			"agent":  ag.ID,
+			"state":  "stopped",
+			"reason": reason,
+		})
+		_ = d.hub.PublishStateRetained(ag.ID, statePayload)
+	}
 	return nil
 }
 

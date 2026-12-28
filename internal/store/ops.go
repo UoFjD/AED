@@ -89,7 +89,6 @@ func (s *Store) UpsertAgent(ctx context.Context, a Agent) error {
 			worktree_path = excluded.worktree_path,
 			git_branch = COALESCE(excluded.git_branch, agents.git_branch),
 			capabilities_json = excluded.capabilities_json,
-			max_turns = excluded.max_turns,
 			expires_at = excluded.expires_at
 	`,
 		a.ID, nullStr(a.ParentID), a.Preset, a.Host, a.WorktreeMode, a.WorktreePath,
@@ -249,6 +248,55 @@ func (s *Store) AdjustAgentTurns(ctx context.Context, id string, deltaUsed, delt
 	_, err := s.wdb.ExecContext(ctx,
 		`UPDATE agents SET turns_used = turns_used + ?, max_turns = max_turns + ? WHERE id = ?`,
 		deltaUsed, deltaMax, id)
+	return err
+}
+
+// RefundAgentTurns returns a child's unused turns to its parent exactly once by
+// clamping the child's max_turns down to turns_used in the same transaction.
+func (s *Store) RefundAgentTurns(ctx context.Context, agentID string) (int, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	var parentID sql.NullString
+	var maxTurns, turnsUsed int
+	err = tx.QueryRowContext(ctx,
+		`SELECT parent_id, max_turns, turns_used FROM agents WHERE id = ?`, agentID).
+		Scan(&parentID, &maxTurns, &turnsUsed)
+	if err == sql.ErrNoRows {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	remaining := maxTurns - turnsUsed
+	if parentID.String == "" || remaining <= 0 {
+		return 0, nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE agents SET max_turns = turns_used WHERE id = ?`, agentID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE agents SET max_turns = max_turns + ? WHERE id = ?`, remaining, parentID.String); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return remaining, nil
+}
+
+// ForfeitRemainingTurns clears a failed spawn's unused allocation without
+// crediting the parent, for callers that already refunded the parent.
+func (s *Store) ForfeitRemainingTurns(ctx context.Context, agentID string) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	_, err := s.wdb.ExecContext(ctx, `UPDATE agents SET max_turns = turns_used WHERE id = ?`, agentID)
 	return err
 }
 
@@ -1295,6 +1343,38 @@ func (s *Store) ReleaseTurnLeases(ctx context.Context, agentID string) ([]string
 			agentID); err != nil {
 			return nil, err
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return released, nil
+}
+
+func (s *Store) ReleaseLeasesForAgent(ctx context.Context, agentID string) ([]string, error) {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	tx, err := s.wdb.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT resource FROM leases WHERE holder = ? ORDER BY resource ASC`, agentID)
+	if err != nil {
+		return nil, err
+	}
+	var released []string
+	for rows.Next() {
+		var r string
+		if err := rows.Scan(&r); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		released = append(released, r)
+	}
+	rows.Close()
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE leases SET holder = NULL, bound_turn_id = NULL, expires_at = NULL WHERE holder = ?`, agentID); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
