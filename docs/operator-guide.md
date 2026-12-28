@@ -105,7 +105,7 @@ test ! -f "$BOX/$ID.response.md" || cat "$BOX/$ID.response.md"
 
 顶层项目 Codex 只创建自己的新报告。反馈中只留必要的本机证据定位信息。原报告保持不变，补充材料用新 ID 引用旧 ID。无共享目录写权限时保留本地草稿并报告路径，不扩大访问范围。
 
-本机已配置当前 AED 会话每 3 小时检查一次。其他机器克隆本仓库不会自动继承定时任务。手动审查可以在 AED 会话发送 `Read docs/prompts/aed-maintainer.md and review pending local reports now.`
+本机已配置当前 AED 会话每小时检查一次。其他机器克隆本仓库不会自动继承定时任务。手动审查可以在 AED 会话发送 `Read docs/prompts/aed-maintainer.md and review pending local reports now.`
 
 AED 维护者按[维护指令](prompts/aed-maintainer.md)扫描，每份报告对应一份[回复](templates/response.md)。选一个 Status 和一个 Disposition。未回复或 in_progress 需要继续跟踪，needs_evidence 等待新证据，deferred 等待决策，resolved 表示已给出可验证结论。已修复时在项目下一次安全升级后复测。若结论不成立，附反例另起报告。示例文件名为 `project-a/20261228T040000Z-abc123.md` 与 `project-a/20261228T040000Z-abc123.response.md`。
 
