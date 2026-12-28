@@ -50,6 +50,7 @@ type eventSub struct {
 }
 
 type Hub struct {
+	slotMu   sync.Mutex // Serialize CAS through retained publication so older snapshots cannot overtake newer ones.
 	cfg      *config.Config
 	store    *store.Store
 	paths    config.Paths
@@ -361,12 +362,15 @@ func (h *Hub) UpsertSlotCAS(ctx context.Context, key string, expectedVersion int
 	if err != nil {
 		return nil, store.SlotDiff{}, nil, err
 	}
+	h.slotMu.Lock()
 	sl, diff, inserted, err := h.store.UpsertSlotCASWithEvent(ctx, key, expectedVersion, contentJSON, summary, updatedBy, turnID, ev)
 	if err != nil {
+		h.slotMu.Unlock()
 		return sl, diff, nil, fmt.Errorf("persist slot and event: %w", err)
 	}
 	snapBytes, _ := json.Marshal(sl)
 	_ = h.PublishRetained("sys/slot/"+sl.Key, snapBytes)
+	h.slotMu.Unlock()
 	h.finishIngress(*inserted, req, forwardMasterTopic, false)
 	return sl, diff, &IngressResult{Event: *inserted}, nil
 }

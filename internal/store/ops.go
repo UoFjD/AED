@@ -762,6 +762,14 @@ func (s *Store) UpsertSlotCASWithEvent(ctx context.Context, key string, expected
 	if err != nil {
 		return sl, diff, nil, err
 	}
+	payload, err := json.Marshal(map[string]any{
+		"key": sl.Key, "version": sl.Version, "summary": sl.Summary,
+		"updated_by": sl.UpdatedBy, "diff": diff,
+	})
+	if err != nil {
+		return nil, SlotDiff{}, nil, err
+	}
+	e.PayloadJSON = string(payload)
 	ev, err := insertFencedEvent(ctx, tx, e, "", "")
 	if err != nil {
 		return nil, SlotDiff{}, nil, err
@@ -876,23 +884,12 @@ func (s *Store) OpenObligationWithEvents(ctx context.Context, o Obligation, even
 }
 
 func transitionObligation(ctx context.Context, ex sqlExecer, id string, expectedStatus *string, newStatus, resultJSON string, resolvedGit *GitAnchor, updatedSeq int64) (int64, error) {
-	var res sql.Result
-	var err error
-	if expectedStatus == nil {
-		res, err = ex.ExecContext(ctx, `
-			UPDATE obligations
-			SET status = ?, result_json = COALESCE(NULLIF(?, ''), result_json),
-			    resolved_git_json = COALESCE(?, resolved_git_json), updated_seq = ?
-			WHERE id = ?`,
-			newStatus, resultJSON, marshalAnchor(resolvedGit), updatedSeq, id)
-	} else {
-		res, err = ex.ExecContext(ctx, `
-			UPDATE obligations
-			SET status = ?, result_json = COALESCE(NULLIF(?, ''), result_json),
-			    resolved_git_json = COALESCE(?, resolved_git_json), updated_seq = ?
-			WHERE id = ? AND status = ?`,
-			newStatus, resultJSON, marshalAnchor(resolvedGit), updatedSeq, id, *expectedStatus)
-	}
+	res, err := ex.ExecContext(ctx, `
+		UPDATE obligations
+		SET status = ?, result_json = COALESCE(NULLIF(?, ''), result_json),
+		    resolved_git_json = COALESCE(?, resolved_git_json), updated_seq = ?
+		WHERE id = ? AND (? IS NULL OR status = ?)`,
+		newStatus, resultJSON, marshalAnchor(resolvedGit), updatedSeq, id, expectedStatus, expectedStatus)
 	if err != nil {
 		return 0, err
 	}

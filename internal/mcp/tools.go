@@ -253,28 +253,12 @@ func (s *Server) toolSlot(ctx context.Context, ag *store.Agent, raw json.RawMess
 
 	turnID, nextTTL, _ := s.currentTurnTTLAndID(ag.ID)
 
-	cur, err := s.store.GetSlot(ctx, in.Key)
-	oldJSON := "{}"
-	if err == nil {
-		oldJSON = cur.ContentJSON
-	} else if !errors.Is(err, store.ErrNotFound) {
-		return nil, err
-	}
-	diff := store.ComputeSlotDiff(oldJSON, string(in.Value))
-	evPayload, _ := json.Marshal(map[string]any{
-		"key":        in.Key,
-		"version":    in.ExpectedVersion + 1,
-		"summary":    in.Summary,
-		"updated_by": "agent:" + ag.ID,
-		"diff":       diff,
-	})
 	sl, slDiff, _, err := s.hub.UpsertSlotCAS(ctx, in.Key, in.ExpectedVersion, string(in.Value), in.Summary, "agent:"+ag.ID, turnID, hub.IngressRequest{
 		Topic:           "bus/slot/" + in.Key + "/updated",
 		Sender:          "agent:" + ag.ID,
 		CallerAgentID:   ag.ID,
 		CausationTurnID: turnID,
 		GroundingTTL:    &nextTTL,
-		PayloadJSON:     string(evPayload),
 	})
 	if errors.Is(err, store.ErrCASConflict) {
 		curJSON, _ := json.Marshal(sl)
