@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 
@@ -105,36 +106,108 @@ func (c *Client) Pub(ctx context.Context, topic, payloadJSON string) (int64, int
 	return res.Seq, res.TTL, nil
 }
 
-// Sub opens a dedicated streaming connection to run.sock and yields matching events until ctx is cancelled.
+// SubEnd reports how a subscription stream terminated and the last cursor
+// position safely observed by the caller.
+type SubEnd struct {
+	Cursor int64
+	Err    error
+}
+
+// SubStream carries ordered matching events and a terminal status with cursor.
+type SubStream struct {
+	Events <-chan store.Event
+	Done   <-chan SubEnd
+}
+
+// Sub opens a live-only streaming connection to run.sock and yields matching
+// events until ctx is cancelled.
 func (c *Client) Sub(ctx context.Context, filter string) (<-chan store.Event, error) {
+	s, err := c.SubFrom(ctx, filter, nil)
+	if err != nil {
+		return nil, err
+	}
+	return s.Events, nil
+}
+
+// SubFrom opens a streaming connection to run.sock. When sinceSeq is nil the
+// stream is live-only starting at the initial max seq; an explicit value
+// (including 0) replays matching events with seq > *sinceSeq first.
+func (c *Client) SubFrom(ctx context.Context, filter string, sinceSeq *int64) (*SubStream, error) {
 	sc, err := Dial(c.sockPath)
 	if err != nil {
 		return nil, err
 	}
-	if err := sc.call("sub", map[string]string{"filter": filter}, nil); err != nil {
+	params := map[string]any{"filter": filter}
+	if sinceSeq != nil {
+		params["since_seq"] = *sinceSeq
+	}
+	var ack struct {
+		Subscribed string `json:"subscribed"`
+		Cursor     int64  `json:"cursor"`
+	}
+	if err := sc.call("sub", params, &ack); err != nil {
 		_ = sc.Close()
 		return nil, err
 	}
-	ch := make(chan store.Event, 64)
+	events := make(chan store.Event)
+	done := make(chan SubEnd, 1)
+	stop := make(chan struct{})
 	go func() {
-		<-ctx.Done()
-		_ = sc.Close()
-	}()
-	go func() {
-		defer close(ch)
-		defer sc.Close()
-		for sc.sc.Scan() {
-			var ev store.Event
-			if err := json.Unmarshal(sc.sc.Bytes(), &ev); err == nil {
-				select {
-				case ch <- ev:
-				case <-ctx.Done():
-					return
-				}
-			}
+		select {
+		case <-ctx.Done():
+			_ = sc.Close()
+		case <-stop:
 		}
 	}()
-	return ch, nil
+	go func() {
+		cursor := ack.Cursor
+		var endErr error
+		defer func() {
+			_ = sc.Close()
+			close(events)
+			close(stop)
+			done <- SubEnd{Cursor: cursor, Err: endErr}
+		}()
+		for sc.sc.Scan() {
+			line := sc.sc.Bytes()
+			var ctrl struct {
+				Type   string `json:"type"`
+				Error  string `json:"error"`
+				Cursor *int64 `json:"cursor"`
+			}
+			if err := json.Unmarshal(line, &ctrl); err == nil && ctrl.Type != "" {
+				if ctrl.Cursor != nil {
+					cursor = *ctrl.Cursor
+				}
+				if ctrl.Type == "error" {
+					if ctrl.Error == "" {
+						ctrl.Error = "sub stream error"
+					}
+					endErr = fmt.Errorf("%s", ctrl.Error)
+				}
+				return
+			}
+			var ev store.Event
+			if err := json.Unmarshal(line, &ev); err != nil || ev.Seq <= 0 {
+				continue
+			}
+			select {
+			case events <- ev:
+				cursor = ev.Seq
+			case <-ctx.Done():
+				endErr = ctx.Err()
+				return
+			}
+		}
+		if ctx.Err() != nil {
+			endErr = ctx.Err()
+		} else if err := sc.sc.Err(); err != nil {
+			endErr = err
+		} else {
+			endErr = io.EOF
+		}
+	}()
+	return &SubStream{Events: events, Done: done}, nil
 }
 
 func (c *Client) MasterGet(ctx context.Context) (*store.Lease, error) {

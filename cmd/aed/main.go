@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -84,7 +85,7 @@ Usage:
   aed status [config.toml]
   aed acp [config.toml]
   aed pub [-c config.toml] <topic> <json_or_text>
-  aed sub [-c config.toml] [topic_filter]
+  aed sub [-c config.toml] [--since-seq N] [topic_filter]
   aed master [-c config.toml] [set <agent_id>]
   aed approve [-c config.toml] <req_id> [--deny]
   aed shock [-c config.toml] <agent_id> [message]
@@ -349,23 +350,49 @@ func cmdPub(args []string) error {
 }
 
 func cmdSub(args []string) error {
-	cl, rest, err := dialFromFlag(args)
-	if err != nil {
+	fs := flag.NewFlagSet("sub", flag.ContinueOnError)
+	cfgFlag := fs.String("c", "", "path to aed.toml")
+	sinceFlag := fs.Int64("since-seq", 0, "replay events with seq greater than N (use 0 to include all history)")
+	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	defer cl.Close()
+	var since *int64
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "since-seq" {
+			v := *sinceFlag
+			since = &v
+		}
+	})
+	rest := fs.Args()
 	filter := "#"
 	if len(rest) > 0 {
 		filter = rest[0]
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	ch, err := cl.Sub(ctx, filter)
+	_, _, paths, err := resolveConfigAndPaths(*cfgFlag)
 	if err != nil {
 		return err
 	}
-	for ev := range ch {
+	cl, err := daemon.Dial(paths.RunSock)
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	stream, err := cl.SubFrom(ctx, filter, since)
+	if err != nil {
+		return err
+	}
+	for ev := range stream.Events {
 		fmt.Printf("[seq=%d ttl=%d sender=%s] %s %s\n", ev.Seq, ev.GroundingTTL, ev.Sender, ev.Topic, ev.PayloadJSON)
+	}
+	end := <-stream.Done
+	if errors.Is(end.Err, context.Canceled) {
+		fmt.Fprintf(os.Stderr, "aed sub: stopped at last cursor seq=%d\n", end.Cursor)
+		return nil
+	}
+	if end.Err != nil {
+		return fmt.Errorf("stream ended at last cursor seq=%d: %w", end.Cursor, end.Err)
 	}
 	return nil
 }

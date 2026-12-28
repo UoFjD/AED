@@ -110,28 +110,15 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 
 		case "sub":
 			var p struct {
-				Filter string `json:"filter"`
+				Filter   string `json:"filter"`
+				SinceSeq *int64 `json:"since_seq"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
 			if p.Filter == "" {
 				p.Filter = "#"
 			}
-			ch, cancel := d.hub.SubscribeEvents(p.Filter)
-			defer cancel()
-			_ = writeLine(rpcResp{OK: true, Result: map[string]string{"subscribed": p.Filter}})
-			for {
-				select {
-				case ev, ok := <-ch:
-					if !ok {
-						return
-					}
-					if err := writeLine(ev); err != nil {
-						return
-					}
-				case <-ctx.Done():
-					return
-				}
-			}
+			d.serveSub(ctx, p.Filter, p.SinceSeq, writeLine)
+			return
 
 		case "master.get":
 			l, err := d.store.GetLease(ctx, "role/master")
@@ -319,6 +306,73 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 
 		default:
 			_ = writeLine(rpcResp{OK: false, Error: "unknown method: " + req.Method})
+		}
+	}
+}
+
+// serveSub streams committed events from SQLite in seq order. The bounded hub
+// subscription is only used as a coalescible wake hint so a slow subscriber can
+// never cause committed events to be dropped or block ingress.
+func (d *Daemon) serveSub(ctx context.Context, filter string, sinceSeq *int64, writeLine func(any) error) {
+	const batchSize = 200
+
+	initialMaxSeq, err := d.store.LatestSeq(ctx)
+	if err != nil {
+		_ = writeLine(rpcResp{OK: false, Error: err.Error()})
+		return
+	}
+	hints, cancel := d.hub.SubscribeEvents(filter)
+	defer cancel()
+
+	cursor := initialMaxSeq
+	if sinceSeq != nil {
+		cursor = *sinceSeq
+	}
+	if err := writeLine(rpcResp{OK: true, Result: map[string]any{"subscribed": filter, "cursor": cursor}}); err != nil {
+		return
+	}
+
+	for {
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			rows, err := d.store.ListEventsSince(ctx, filter, cursor, batchSize)
+			if err != nil {
+				_ = writeLine(map[string]any{"type": "error", "error": err.Error(), "cursor": cursor})
+				return
+			}
+			if len(rows) == 0 {
+				break
+			}
+			for _, ev := range rows {
+				if err := writeLine(ev); err != nil {
+					return
+				}
+				cursor = ev.Seq
+			}
+			if len(rows) < batchSize {
+				break
+			}
+		}
+
+		select {
+		case _, ok := <-hints:
+			if !ok {
+				return
+			}
+			for drain := true; drain; {
+				select {
+				case _, ok := <-hints:
+					if !ok {
+						return
+					}
+				default:
+					drain = false
+				}
+			}
+		case <-ctx.Done():
+			return
 		}
 	}
 }
