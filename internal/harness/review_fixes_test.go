@@ -120,3 +120,21 @@ func TestExecuteNeedsWorkingDirectory(t *testing.T) {
 		t.Fatal("missing cwd approved")
 	}
 }
+
+func TestPermissionSelectionIsOneShot(t *testing.T) {
+	opts := []harness.PermissionOption{
+		{OptionID: "persist", Kind: "allow_always"}, {OptionID: "never", Kind: "reject_always"},
+		{OptionID: "yes", Kind: "allow_once"}, {OptionID: "no", Kind: "reject_once"},
+	}
+	for _, tc := range []struct {
+		options []harness.PermissionOption
+		allow   bool
+		want    string
+	}{
+		{opts, true, "yes"}, {opts, false, "no"}, {opts[:2], true, ""}, {opts[:2], false, ""}, {nil, true, ""},
+	} {
+		if got := harness.PickOptionID(tc.options, tc.allow); got != tc.want {
+			t.Errorf("allow=%v got %q want %q", tc.allow, got, tc.want)
+		}
+	}
+}

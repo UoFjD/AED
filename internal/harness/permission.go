@@ -162,20 +162,19 @@ func EvaluateAutoWorktree(worktreePath string, params PermissionParams) bool {
 	}
 }
 
+// AED authorizes a single request. Never select a persistent grant or
+// fabricate an option the adapter did not offer.
 func PickOptionID(options []PermissionOption, allow bool) string {
-	for _, opt := range options {
-		k := strings.ToLower(opt.Kind)
-		if allow && (k == "allow_once" || k == "allow_always" || strings.HasPrefix(k, "allow")) {
-			return opt.OptionID
-		}
-		if !allow && (k == "reject_once" || k == "reject_always" || strings.HasPrefix(k, "reject") || strings.HasPrefix(k, "deny")) {
-			return opt.OptionID
-		}
-	}
+	kind := "reject_once"
 	if allow {
-		return "allow_once"
+		kind = "allow_once"
 	}
-	return "reject_once"
+	for _, opt := range options {
+		if opt.OptionID != "" && strings.EqualFold(opt.Kind, kind) {
+			return opt.OptionID
+		}
+	}
+	return ""
 }
 
 type PermissionBroker struct {

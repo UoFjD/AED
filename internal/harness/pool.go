@@ -255,6 +255,9 @@ func (p *Pool) bootProcess(
 				allow = err == nil && dec.Allow
 			}
 			optID := PickOptionID(pp.Options, allow)
+			if optID == "" {
+				return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
+			}
 			return map[string]any{
 				"outcome": map[string]any{
 					"outcome":  "selected",
