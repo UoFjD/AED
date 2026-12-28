@@ -1202,18 +1202,16 @@ func (r *Reconciler) checkDeadlock(ctx context.Context, anyRunning bool) {
 		return
 	}
 
-	// Any armed waits belonging to active (non-stopped, non-fault) agents?
-	if r.hasLiveArmedWaits(ctx) {
-		r.cancelDeadlockTimer()
-		return
-	}
-
-	count, ids, err := r.store.CountOpenObligations(ctx)
-	if err != nil || count == 0 {
+	ids, _, total, err := r.deadlockCandidates(ctx)
+	if err != nil || total == 0 {
 		r.cancelDeadlockTimer()
 		r.mu.Lock()
 		r.deadlockAlertedSig = ""
 		r.mu.Unlock()
+		return
+	}
+	if len(ids) == 0 {
+		r.cancelDeadlockTimer()
 		return
 	}
 
@@ -1230,18 +1228,52 @@ func (r *Reconciler) checkDeadlock(ctx context.Context, anyRunning bool) {
 	r.mu.Unlock()
 }
 
-func (r *Reconciler) hasLiveArmedWaits(ctx context.Context) bool {
+// deadlockCandidates returns the open/claimed obligations currently considered
+// stalled. With no live armed waits, all open/claimed obligations are reported
+// (existing behavior). With live waits elsewhere, only obligations assigned to
+// a local idle agent that has no armed wait of its own are reported.
+func (r *Reconciler) deadlockCandidates(ctx context.Context) (ids []string, hasWaits bool, total int, err error) {
+	all, err := r.store.ListObligations(ctx, "", "")
+	if err != nil {
+		return nil, false, 0, err
+	}
+	liveWaits := r.liveArmedWaitsByAgent(ctx)
+	hasWaits = len(liveWaits) > 0
+	for _, o := range all {
+		if o.Status != "open" && o.Status != "claimed" {
+			continue
+		}
+		total++
+		if !hasWaits {
+			ids = append(ids, o.ID)
+			continue
+		}
+		if liveWaits[o.Assignee] {
+			continue
+		}
+		ag, err := r.store.GetAgent(ctx, o.Assignee)
+		if err != nil || ag.State != "idle" {
+			continue
+		}
+		ids = append(ids, o.ID)
+	}
+	sort.Strings(ids)
+	return ids, hasWaits, total, nil
+}
+
+func (r *Reconciler) liveArmedWaitsByAgent(ctx context.Context) map[string]bool {
+	out := make(map[string]bool)
 	armedWaits, err := r.store.ListArmedWaits(ctx, "")
-	if err != nil || len(armedWaits) == 0 {
-		return false
+	if err != nil {
+		return out
 	}
 	for _, w := range armedWaits {
 		ag, err := r.store.GetAgent(ctx, w.AgentID)
 		if err == nil && ag.State != "stopped" && ag.State != "fault" {
-			return true
+			out[w.AgentID] = true
 		}
 	}
-	return false
+	return out
 }
 
 func (r *Reconciler) cancelDeadlockTimer() {
@@ -1267,11 +1299,8 @@ func (r *Reconciler) confirmAndEmitDeadlock(sig string, ids []string) {
 	}
 	r.mu.Unlock()
 
-	if r.hasLiveArmedWaits(ctx) {
-		return
-	}
-	count, curIDs, err := r.store.CountOpenObligations(ctx)
-	if err != nil || count == 0 || strings.Join(curIDs, ",") != sig {
+	curIDs, hasWaits, total, err := r.deadlockCandidates(ctx)
+	if err != nil || total == 0 || len(curIDs) == 0 || strings.Join(curIDs, ",") != sig {
 		return
 	}
 
@@ -1289,6 +1318,9 @@ func (r *Reconciler) confirmAndEmitDeadlock(sig string, ids []string) {
 		"orphan_obligations": ids,
 	})
 	ttl := 2
+	if hasWaits {
+		ttl = 0
+	}
 	_, _ = r.hub.Ingress(ctx, hub.IngressRequest{
 		Topic:           "irq/critical/quiescent_deadlock",
 		EffectiveTarget: masterID,
