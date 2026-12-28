@@ -131,6 +131,7 @@ type Turn struct {
 	StopReason   string     `json:"stop_reason,omitempty"`
 	StartedAt    int64      `json:"started_at"`
 	EndedAt      *int64     `json:"ended_at,omitempty"`
+	Truncated    bool       `json:"truncated,omitempty"`
 }
 
 type WakeCommitParams struct {
@@ -157,6 +158,7 @@ type TranscriptItem struct {
 	ExitCode    *int   `json:"exit_code,omitempty"`
 	ContentText string `json:"content_text"`
 	RawJSON     string `json:"raw_json,omitempty"`
+	Truncated   bool   `json:"truncated,omitempty"`
 	CreatedAt   int64  `json:"created_at"`
 }
 
