@@ -141,7 +141,7 @@ func TestTurnRecorderExtractsNestedACPContentAndExitCodes(t *testing.T) {
 	}
 
 	// Verify FTS5 search finds the opencode error message in content_text
-	hits, err := st.SearchTranscript(ctx, "w1", "No tool named", 10)
+	hits, err := st.SearchTranscript(ctx, "w1", nil, "No tool named", 10)
 	if err != nil || len(hits) == 0 {
 		t.Fatalf("FTS5 failed to find tool error in content_text: err=%v hits=%d", err, len(hits))
 	}
@@ -177,7 +177,7 @@ func TestTurnRecorderCoalescesStreamingThoughts(t *testing.T) {
 	if thoughts[0].ContentText != "Let me check CRC32C checksum." || thoughts[1].ContentText != "Now commit changes." {
 		t.Fatalf("unexpected coalesced thoughts: %q | %q", thoughts[0].ContentText, thoughts[1].ContentText)
 	}
-	hits, err := st.SearchTranscript(ctx, "w1", "CRC32C checksum", 10)
+	hits, err := st.SearchTranscript(ctx, "w1", nil, "CRC32C checksum", 10)
 	if err != nil || len(hits) != 1 {
 		t.Fatalf("FTS5 phrase across coalesced thought failed: err=%v hits=%d", err, len(hits))
 	}

@@ -158,21 +158,25 @@ func (s *Server) toolInspect(ctx context.Context, ag *store.Agent, raw json.RawM
 		if targetAgent == "self" {
 			targetAgent = ag.ID
 		}
-		turnScoped := len(tParts) == 3 && tParts[1] == "turn"
-		if in.Query != "" && !turnScoped {
-			hits, err := s.store.SearchTranscript(ctx, targetAgent, in.Query, in.Limit)
+		var scope *int64
+		if len(tParts) == 3 && tParts[1] == "turn" {
+			id, err := strconv.ParseInt(tParts[2], 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("[EINVAL] invalid turn id %q", tParts[2])
+			}
+			scope = &id
+		}
+		if in.Query != "" {
+			hits, err := s.store.SearchTranscript(ctx, targetAgent, scope, in.Query, in.Limit)
 			if err != nil {
 				return nil, err
 			}
 			return map[string]any{"matches": truncateItems(hits, false)}, nil
 		}
-		if turnScoped {
-			turnID, err := strconv.ParseInt(tParts[2], 10, 64)
-			if err != nil {
-				return nil, fmt.Errorf("[EINVAL] invalid turn id %q", tParts[2])
-			}
+		if scope != nil {
+			turnID := *scope
 			full := qvals.Get("full") == "true"
-			if itemIDStr := qvals.Get("item_id"); in.Query == "" && itemIDStr != "" {
+			if itemIDStr := qvals.Get("item_id"); itemIDStr != "" {
 				iid, err := strconv.ParseInt(itemIDStr, 10, 64)
 				if err != nil {
 					return nil, fmt.Errorf("[EINVAL] invalid item_id %q", itemIDStr)
@@ -196,13 +200,6 @@ func (s *Server) toolInspect(ctx context.Context, ag *store.Agent, raw json.RawM
 			}
 			if turn.AgentID != targetAgent {
 				return nil, fmt.Errorf("[EINVAL] turn %d does not belong to agent %q", turnID, targetAgent)
-			}
-			if in.Query != "" {
-				hits, err := s.store.SearchTranscriptTurn(ctx, targetAgent, turnID, in.Query, in.Limit)
-				if err != nil {
-					return nil, err
-				}
-				return map[string]any{"matches": truncateItems(hits, false)}, nil
 			}
 			items, err := s.store.GetTranscriptItems(ctx, turnID)
 			if err != nil {

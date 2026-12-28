@@ -199,7 +199,7 @@ func TestStoreTranscriptFTS5AndFileTouches(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hits, err := st.SearchTranscript(ctx, "lsu", "store_forwarding_hazard", 10)
+	hits, err := st.SearchTranscript(ctx, "lsu", nil, "store_forwarding_hazard", 10)
 	if err != nil {
 		t.Fatalf("SearchTranscript failed: %v", err)
 	}

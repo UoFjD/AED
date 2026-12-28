@@ -22,7 +22,7 @@ func TestSearchTranscriptHandlesPathsDotsAndFTSKeywords(t *testing.T) {
 	})
 
 	for _, q := range []string{"rtl/lsu/fwd.sv", "build.log", "NOT", "AND", "a+b"} {
-		hits, err := st.SearchTranscript(ctx, "lsu", q, 10)
+		hits, err := st.SearchTranscript(ctx, "lsu", nil, q, 10)
 		if err != nil {
 			t.Fatalf("SearchTranscript(%q) returned syntax error: %v", q, err)
 		}
