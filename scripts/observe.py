@@ -40,11 +40,12 @@ def main():
              started_at, ended_at, stop_reason, input_tokens, cached_tokens, output_tokens
              FROM turns WHERE id=?""", turn)
         # Some adapters use the full shell command as the tool title.
-        show(db, "items", """SELECT id, item_seq, kind, exit_code,
+        show(db, "items", """SELECT i.id, item_seq, kind, exit_code,
+             i.created_at - t.started_at AS recorded_after_ms,
              CASE WHEN tool_name IS NOT NULL THEN dense_rank() OVER (ORDER BY tool_name)
              END AS tool_group,
-             length(CAST(content_text AS BLOB)) AS text_bytes FROM transcript_items
-             WHERE turn_id=? ORDER BY item_seq, id""", turn)
+             length(CAST(content_text AS BLOB)) AS text_bytes FROM transcript_items i
+             JOIN turns t ON t.id=i.turn_id WHERE i.turn_id=? ORDER BY item_seq, i.id""", turn)
         show(db, "emitted", """SELECT seq, topic, grounding_ttl, created_at FROM events
              WHERE causation_turn_id=? ORDER BY seq""", turn)
     else:

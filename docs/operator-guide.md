@@ -86,6 +86,26 @@ python3 "$AED_HOME/scripts/observe.py" "$WS" --summary
 
 需要具体证据时，按已授权的 Agent 能力使用 `aed_inspect`，例如 `aed://obligation/<id>`、`aed://transcript/worker/turn/2`。确认 item ID 后再追加 `?item_id=8&full=true`。读取 Inbox 用 `ack=false` 避免移动消费游标。顶层 Codex 不必接入 Agent 的 MCP 身份。仅在必要时按 ID 本地只读查询原始证据。审批、日志和回放均避免转发原文。中断处理和交接见[恢复手册](recovery.md)。
 
+### 主控已启动，但迟迟没有派单
+
+先记下原始事件 seq、Agent 和 Turn ID，用同一组标识复查。运行中的轮次可在 `aed status --verbose` 查看 `liveness`。需要 CLI 和 daemon 均包含 `1911fad`，只更换 CLI 无法读取旧进程尚未记录的时间。不要为获取诊断中断现有任务。
+
+| 字段 | 含义 |
+|---|---|
+| `turn_elapsed_ms` | 从数据库记录的轮次起点至本次查询的毫秒数 |
+| `prompt_elapsed_ms` | 本次 ACP 调用已经过的毫秒数，包括等待上游和工具执行的时间 |
+| `last_update_age_ms` | 距本轮最近一次收到 ACP session/update 的毫秒数，包括尚未写入轨迹的片段。none 表示这次调用还未收到更新 |
+| `no matching active prompt` | 该运行轮次没有对应的在途调用记录，可能处于准备、收尾、快照切换或旧版 daemon。不能据此断定故障 |
+
+这些时间只反映 AED 能看到的边界，不能证明上游是否正在重试。
+
+以下时间是监督者的检查节奏，不是超时或重试条件。
+
+1. 收到请求后，先确认主控 Turn 的 trigger_seqs 包含该事件。没有对应 Turn 时检查路由、Wait、Mask 和预算。已有 running Turn 则不要重复发布。模板里的 1500 秒只在 MA 调用 `aed_await` 后生效，不能限制首次派单耗时。
+2. 若约一分钟仍无派单，查看 `status --verbose` 的 Pending Permissions 和该节点的运行信息。审批请求需单独核对。记录最近一次更新只表明适配器发送过消息，不能证明模型正在推理。看不到更新也无法区分排队、重试、网络延迟和模型首包耗时。
+3. 仍无变化时可在约五分钟再采样一次，期间继续独立准备验收。用 `observe.py "$WS" --turn <id>` 检查工具与发出事件，`recorded_after_ms` 是轨迹条目写入距 Turn 起点的时间。内核帧来自 AED，文本和思考片段可能缓冲，不能从第一条落库时间反推首个 ACP 更新。
+4. 超过项目可接受的等待时间时，汇报两次观察和影响，先核对实际责任、工作树与副作用。若决定取消，确认主控仍在目标轮次，检查其终态后再判断是否补派。仅补缺失的工作。没有可用的重试证据时不要推断供应商故障。
+
 ## 提交反馈和查收回复
 
 仅报告能影响真实交付的具体问题。先查已有决策和同项目回复，区分项目失败、模型误用、适配器限制和 AED 缺陷。阻塞时尽早报告，同时尝试不重复副作用的绕行。不要为收集反馈额外唤醒 Worker。
