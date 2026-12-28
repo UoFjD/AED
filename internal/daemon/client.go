@@ -269,12 +269,25 @@ func (c *Client) AcknowledgeInterruptedTurn(ctx context.Context, turnID int64) (
 	return &turn, nil
 }
 
-func (c *Client) ACPHistory(ctx context.Context, sinceTurnID int64) ([]HistoryTurn, error) {
-	var hist []HistoryTurn
-	if err := c.call("acp.history", map[string]int64{"since_turn_id": sinceTurnID}, &hist); err != nil {
-		return nil, err
+func (c *Client) ACPHistory(ctx context.Context, since int64, summary bool) ([]HistoryTurn, error) {
+	var out []HistoryTurn
+	for {
+		var page []HistoryTurn
+		if err := c.call("acp.history", map[string]any{"since_turn_id": since, "summary": summary}, &page); err != nil {
+			return nil, err
+		}
+		out = append(out, page...)
+		if len(page) < 200 {
+			return out, nil
+		}
+		since = page[len(page)-1].Turn.ID
 	}
-	return hist, nil
+}
+
+func (c *Client) ACPCursor() (int64, error) {
+	var id int64
+	err := c.call("acp.history", map[string]bool{"cursor": true}, &id)
+	return id, err
 }
 
 func (c *Client) ACPCancel(ctx context.Context) error {

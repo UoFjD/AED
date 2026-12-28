@@ -339,34 +339,26 @@ func (m *mockAgent) handlePrompt(prompt string) string {
 		})
 		return "end_turn"
 
-	case "perm_test":
-		// Request permission inside worktree AND outside worktree
-		inResp, _ := m.callHost("session/request_permission", map[string]any{
-			"sessionId": m.sessionID,
-			"toolCall": map[string]any{
-				"toolCallId": "p_in",
-				"title":      "edit inside",
-				"kind":       "edit",
-				"locations":  []map[string]any{{"path": filepath.Join(m.cwd, "inside.txt")}},
-			},
-			"options": []map[string]any{
-				{"optionId": "allow_once", "kind": "allow_once", "name": "Allow"},
-				{"optionId": "reject_once", "kind": "reject_once", "name": "Reject"},
-			},
-		})
-		outResp, _ := m.callHost("session/request_permission", map[string]any{
-			"sessionId": m.sessionID,
-			"toolCall": map[string]any{
-				"toolCallId": "p_out",
-				"title":      "edit outside",
-				"kind":       "edit",
-				"locations":  []map[string]any{{"path": filepath.Join(filepath.Dir(m.cwd), "escape.txt")}},
-			},
-			"options": []map[string]any{
-				{"optionId": "allow_once", "kind": "allow_once", "name": "Allow"},
-				{"optionId": "reject_once", "kind": "reject_once", "name": "Reject"},
-			},
-		})
+	case "perm_test", "parallel_permissions":
+		request := func(id, path string) rpcMsg {
+			resp, _ := m.callHost("session/request_permission", map[string]any{
+				"sessionId": m.sessionID, "toolCall": map[string]any{"toolCallId": id, "title": "edit " + id, "kind": "edit", "locations": []map[string]any{{"path": path}}},
+				"options": []map[string]any{{"optionId": "allow_once", "kind": "allow_once", "name": "Allow"}, {"optionId": "reject_once", "kind": "reject_once", "name": "Reject"}},
+			})
+			return resp
+		}
+		var inResp, outResp rpcMsg
+		inside := func() rpcMsg { return request("p_in", filepath.Join(m.cwd, "inside.txt")) }
+		outside := func() rpcMsg { return request("p_out", filepath.Join(filepath.Dir(m.cwd), "escape.txt")) }
+		if *flagScenario == "parallel_permissions" {
+			ch := make(chan rpcMsg, 1)
+			go func() { ch <- inside() }()
+			outResp = outside()
+			inResp = <-ch
+		} else {
+			inResp = inside()
+			outResp = outside()
+		}
 		m.emitUpdate(map[string]any{
 			"sessionUpdate": "agent_message_chunk",
 			"content":       map[string]any{"type": "text", "text": fmt.Sprintf("in=%s out=%s", string(inResp.Result), string(outResp.Result))},

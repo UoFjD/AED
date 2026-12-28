@@ -750,6 +750,11 @@ func (r *Reconciler) launchTurn(cand wakeCandidate) launchResult {
 		r.mu.Unlock()
 		turnCancel()
 		if cand.humanReq != nil {
+			if err == store.ErrStaleLease {
+				// The pivot won before dispatch. Leave this uncommitted request queued.
+				r.TriggerReconcile()
+				return launchDeferred
+			}
 			cand.humanReq.done <- humanPromptResp{err: err}
 		}
 		return launchRejected

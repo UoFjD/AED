@@ -133,11 +133,13 @@ func (s *Server) Serve(ctx context.Context) error {
 
 		case "session/new":
 			// Non-destructive attach (like tmux attach): do NOT reset Master session
-			hist, _ := s.client.ACPHistory(serveCtx, 0)
-			s.mu.Lock()
-			if len(hist) > 0 {
-				s.lastSeenTurnID = hist[len(hist)-1].Turn.ID
+			cursor, err := s.client.ACPCursor()
+			if err != nil {
+				_ = s.send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": &rpcErr{Code: -32000, Message: err.Error()}})
+				continue
 			}
+			s.mu.Lock()
+			s.lastSeenTurnID = cursor
 			s.mu.Unlock()
 			_ = s.send(map[string]any{
 				"jsonrpc": "2.0",
@@ -149,7 +151,7 @@ func (s *Server) Serve(ctx context.Context) error {
 
 		case "session/load":
 			// Replay full master timeline (with Master Pivot dividers) before returning result
-			hist, err := s.client.ACPHistory(serveCtx, 0)
+			hist, err := s.client.ACPHistory(serveCtx, 0, false)
 			if err != nil {
 				_ = s.send(map[string]any{
 					"jsonrpc": "2.0",
@@ -248,6 +250,9 @@ func (s *Server) Serve(ctx context.Context) error {
 	// waiting so queued prompts cannot block shutdown indefinitely.
 	cancel()
 	s.promptWG.Wait()
+	s.mu.Lock()
+	clear(s.pendingPerms)
+	s.mu.Unlock()
 	return sc.Err()
 }
 
@@ -268,7 +273,7 @@ func (s *Server) handlePrompt(ctx context.Context, reqID json.RawMessage, text s
 	}()
 
 	// Sync any background Master turns completed while idle as a concise prefix summary
-	if hist, err := s.client.ACPHistory(ctx, lastSeen); err == nil && len(hist) > 0 {
+	if hist, err := s.client.ACPHistory(ctx, lastSeen, true); err == nil && len(hist) > 0 {
 		var summaries []string
 		for _, ht := range hist {
 			if ht.PivotFrom != "" {
@@ -343,10 +348,10 @@ func (s *Server) watchPermissions(ctx context.Context, ch <-chan harness.Permiss
 			if !active {
 				continue
 			}
-			idRaw, _ := json.Marshal(pr.ReqID)
+
 			_ = s.send(map[string]any{
 				"jsonrpc": "2.0",
-				"id":      idRaw,
+				"id":      pr.ReqID,
 				"method":  "session/request_permission",
 				"params": map[string]any{
 					"sessionId": logicalSessionID,
@@ -374,21 +379,10 @@ func (s *Server) handlePermissionReply(ctx context.Context, msg rpcMsg) {
 	}
 	var res struct {
 		Outcome struct {
+			Outcome  string `json:"outcome"`
 			OptionID string `json:"optionId"`
 		} `json:"outcome"`
 	}
-	_ = json.Unmarshal(msg.Result, &res)
-	allow := false
-	matchedOption := false
-	for _, opt := range pr.Options {
-		if opt.OptionID == res.Outcome.OptionID {
-			matchedOption = true
-			allow = strings.HasPrefix(strings.ToLower(opt.Kind), "allow")
-			break
-		}
-	}
-	if !matchedOption {
-		allow = strings.HasPrefix(strings.ToLower(res.Outcome.OptionID), "allow")
-	}
+	allow := json.Unmarshal(msg.Result, &res) == nil && res.Outcome.Outcome == "selected" && res.Outcome.OptionID != "" && res.Outcome.OptionID == harness.PickOptionID(pr.Options, true)
 	_ = s.client.Approve(ctx, pr.ReqID, allow, "acp")
 }

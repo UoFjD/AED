@@ -15,9 +15,10 @@ import (
 	"github.com/aed-runtime/aed/internal/acpserver"
 	"github.com/aed-runtime/aed/internal/config"
 	"github.com/aed-runtime/aed/internal/daemon"
+	"github.com/aed-runtime/aed/internal/store"
 )
 
-func startLiveDaemon(t *testing.T) (config.Paths, *daemon.Client) {
+func startLiveDaemon(t *testing.T, scenario, mode string) (config.Paths, *daemon.Client) {
 	t.Helper()
 	mockBin := filepath.Join(t.TempDir(), "mockacp")
 	cmd := exec.Command("go", "build", "-o", mockBin, "../testutil/mockacp")
@@ -46,13 +47,13 @@ wake_debounce_ms = 50
 
 [presets.mock]
 command = "` + mockBin + `"
-args = ["-acp-mcp", "-scenario=echo"]
+args = ["-acp-mcp", "-scenario=` + scenario + `"]
 
 [agents.arch]
 preset = "mock"
 autostart = true
 worktree = "shared"
-permission_mode = "auto_worktree"
+permission_mode = "` + mode + `"
 capabilities = ["emit:#", "sub:#", "wake:#", "inspect:*"]
 subscriptions = [
   { filter = "inbox/master", wake = true },
@@ -64,7 +65,7 @@ subscriptions = [
 preset = "mock"
 autostart = true
 worktree = "isolated"
-permission_mode = "auto_worktree"
+permission_mode = "` + mode + `"
 capabilities = ["emit:#", "sub:#", "wake:#", "inspect:*"]
 subscriptions = [
   { filter = "inbox/master", wake = true },
@@ -164,7 +165,7 @@ func (c *acpPipeClient) readUntilID(t *testing.T, wantID int) (resp map[string]a
 }
 
 func TestACPLifecycleNoUnsolicitedUpdatesPivotReplayAndBackgroundSummary(t *testing.T) {
-	paths, ctl := startLiveDaemon(t)
+	paths, ctl := startLiveDaemon(t, "echo", "auto_worktree")
 	ctx := context.Background()
 
 	// Session 1: initialize -> session/new -> session/prompt -> keep idle while background turn runs
@@ -200,7 +201,7 @@ func TestACPLifecycleNoUnsolicitedUpdatesPivotReplayAndBackgroundSummary(t *test
 	// Wait for background turn to complete in daemon
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		h, _ := ctl.ACPHistory(ctx, 0)
+		h, _ := ctl.ACPHistory(ctx, 0, false)
 		if len(h) >= 2 {
 			break
 		}
@@ -250,5 +251,126 @@ func TestACPLifecycleNoUnsolicitedUpdatesPivotReplayAndBackgroundSummary(t *test
 	time.Sleep(50 * time.Millisecond)
 	if !daemon.IsRunning(paths) {
 		t.Fatalf("daemon crashed after session/cancel")
+	}
+}
+
+func TestPermissionRoundTrip(t *testing.T) {
+	paths, ctl := startLiveDaemon(t, "parallel_permissions", "delegate")
+	ctx := t.Context()
+	type msg = map[string]any
+	for _, mode := range []string{"selected", "cancelled", "unknown", "detach"} {
+		t.Run(mode, func(t *testing.T) {
+			c, closeClient := startACPFrontend(t, paths.RunSock)
+			c.send(t, msg{"id": 1, "method": "session/new", "params": msg{}})
+			c.readUntilID(t, 1)
+			c.send(t, msg{"id": 2, "method": "session/prompt", "params": msg{"sessionId": "aed-master", "prompt": []msg{{"type": "text", "text": "permission"}}}})
+			ids := map[string]string{}
+			for len(ids) < 2 && c.sc.Scan() {
+				var req struct {
+					ID     string
+					Method string
+					Params struct{ ToolCall struct{ ToolCallID string } }
+				}
+				if json.Unmarshal(c.sc.Bytes(), &req) != nil || req.Method != "session/request_permission" {
+					continue
+				}
+				ids[req.Params.ToolCall.ToolCallID] = req.ID
+			}
+			st, err := ctl.Status(ctx)
+			if err != nil || len(st.PendingPermissions) != 2 {
+				t.Fatal("pending", err)
+			}
+			for _, req := range st.PendingPermissions {
+				if ids[req.ToolCall.ToolCallID] != req.ReqID {
+					t.Fatal("permission ID mismatch", ids, req.ReqID)
+				}
+			}
+			if mode == "detach" {
+				closeClient()
+				// Detach must not approve or kill a running agent. The control plane still owns both requests.
+				for _, id := range ids {
+					if err := ctl.Approve(ctx, id, false, "operator"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
+				defer closeClient()
+				reply := func(key, outcome, option string) {
+					c.send(t, msg{"id": ids[key], "result": msg{"outcome": msg{"outcome": outcome, "optionId": option}}})
+				}
+				reply("p_out", "selected", "reject_once")
+				reply("p_out", "selected", "allow_once")
+				switch mode {
+				case "unknown":
+					reply("p_in", "selected", "allow_fake")
+				case "cancelled":
+					reply("p_in", "cancelled", "allow_once")
+				default:
+					reply("p_in", "selected", "allow_once")
+				}
+				resp, updates := c.readUntilID(t, 2)
+				text := strings.Join(updates, "")
+				if resp["error"] != nil || !strings.Contains(text, "reject_once") || strings.Contains(text, "allow_once") != (mode == "selected") {
+					t.Fatalf("execution result %s", text)
+				}
+			}
+			st, err = ctl.Status(ctx)
+			if err != nil || len(st.PendingPermissions) != 0 {
+				t.Fatal("unresolved permission", err)
+			}
+		})
+	}
+}
+
+func TestPivotRejectsStaleHumanDispatch(t *testing.T) {
+	paths, ctl := startLiveDaemon(t, "echo", "auto_worktree")
+	ctx := t.Context()
+	st, err := store.Open(paths.StateDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err = ctl.MasterSet(ctx, "lsu"); err != nil {
+		t.Fatal(err)
+	}
+	// An already evaluated candidate for arch has not committed any side effects.
+	if _, err = st.CommitWakeTurn(ctx, store.WakeCommitParams{AgentID: "arch", WakeType: "human_prompt", HumanPrompt: "stale"}); err != store.ErrStaleLease {
+		t.Fatalf("stale master: %v", err)
+	}
+	out, err := ctl.ACPPrompt(ctx, "after pivot", nil)
+	if err != nil || out.AgentID != "lsu" {
+		t.Fatal(out, err)
+	}
+}
+
+func TestHistoryAcrossWorkerPagesAndPivot(t *testing.T) {
+	paths, c := startLiveDaemon(t, "echo", "auto_worktree")
+	ctx := t.Context()
+	s, e := store.Open(paths.StateDB)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	for i := 0; i < 402; i++ {
+		if i == 401 {
+			if _, e = c.MasterSet(ctx, "lsu"); e != nil {
+				t.Fatal(e)
+			}
+		}
+		who := "lsu"
+		if i >= 201 && i < 401 {
+			who = "arch"
+		}
+		tr, e := s.StartTurn(ctx, who, nil, 8, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = s.EndTurn(ctx, tr.ID, nil, 0, 0, 0, "end_turn"); e != nil {
+			t.Fatal(e)
+		}
+	}
+	h, e := c.ACPHistory(ctx, 0, false)
+	if e != nil || len(h) != 201 || h[0].Turn.ID != 202 || h[200].PivotFrom != "arch" || h[200].Turn.ID != 402 {
+		t.Fatalf("history count %d: %v", len(h), e)
 	}
 }

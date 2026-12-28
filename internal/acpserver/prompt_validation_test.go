@@ -6,7 +6,7 @@ import (
 )
 
 func TestACPPromptRejectsUnsupportedAndEmptyBlocks(t *testing.T) {
-	paths, ctl := startLiveDaemon(t)
+	paths, ctl := startLiveDaemon(t, "echo", "auto_worktree")
 	client, closeFrontend := startACPFrontend(t, paths.RunSock)
 	defer closeFrontend()
 
@@ -51,7 +51,7 @@ func TestACPPromptRejectsUnsupportedAndEmptyBlocks(t *testing.T) {
 	}
 
 	// No prompt from the invalid requests may have been dispatched.
-	hist, err := ctl.ACPHistory(context.Background(), 0)
+	hist, err := ctl.ACPHistory(context.Background(), 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}

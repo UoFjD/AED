@@ -267,16 +267,12 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 				_ = writeLine(rpcResp{OK: false, Error: fmt.Sprintf("agent %q not found", p.AgentID)})
 				continue
 			}
-			prevHolder := ""
-			if prev, err := d.store.GetLease(ctx, "role/master"); err == nil {
-				prevHolder = prev.Holder
-			}
 			l, err := d.store.ForceSetMaster(ctx, p.AgentID)
 			if err != nil {
 				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
 				continue
 			}
-			d.recordMasterPivot(ctx, prevHolder, l.Holder, l.Epoch)
+
 			if snap, err := json.Marshal(map[string]any{"holder": l.Holder, "epoch": l.Epoch}); err == nil {
 				_ = d.hub.PublishRetained("sys/instance/master", snap)
 			}
@@ -377,9 +373,20 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 		case "acp.history":
 			var p struct {
 				SinceTurnID int64 `json:"since_turn_id"`
+				Summary     bool  `json:"summary"`
+				Cursor      bool  `json:"cursor"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
-			hist, err := d.buildMasterHistory(ctx, p.SinceTurnID)
+			if p.Cursor {
+				latest, e := d.store.LatestTurnID(ctx)
+				if e != nil {
+					_ = writeLine(rpcResp{Error: e.Error()})
+				} else {
+					_ = writeLine(rpcResp{OK: true, Result: latest})
+				}
+				continue
+			}
+			hist, err := d.buildMasterHistory(ctx, p.SinceTurnID, p.Summary)
 			if err != nil {
 				_ = writeLine(rpcResp{OK: false, Error: err.Error()})
 			} else {
@@ -414,6 +421,8 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 			}
 
 		case "acp.permissions":
+			watchCtx, cancel := streamContext()
+			defer cancel()
 			wid, ch := d.addPermWatcher()
 			defer d.removePermWatcher(wid)
 			_ = writeLine(rpcResp{OK: true, Result: map[string]bool{"watching": true}})
@@ -429,7 +438,7 @@ func (d *Daemon) handleConn(ctx context.Context, conn net.Conn, mcpOnly bool) {
 					if err := writeLine(pr); err != nil {
 						return
 					}
-				case <-ctx.Done():
+				case <-watchCtx.Done():
 					return
 				}
 			}
@@ -591,38 +600,66 @@ func (d *Daemon) rpcStatus(ctx context.Context, verbose bool) (*StatusResult, er
 	return res, nil
 }
 
-func (d *Daemon) buildMasterHistory(ctx context.Context, sinceTurnID int64) ([]HistoryTurn, error) {
-	var pivots []masterPivotRecord
-	if raw, err := d.store.GetMeta(ctx, "master_pivots"); err == nil {
-		_ = json.Unmarshal([]byte(raw), &pivots)
-	}
-	masterAtTurn := func(turnID int64) string {
-		holder := d.cfg.Instance.InitialMaster
-		for _, pv := range pivots {
-			if turnID > pv.AfterTurn {
-				holder = pv.To
-			}
-		}
-		return holder
-	}
-
-	turns, err := d.store.ListTurnsSinceID(ctx, sinceTurnID, 200)
-	if err != nil {
+func (d *Daemon) buildMasterHistory(ctx context.Context, since int64, summary bool) ([]HistoryTurn, error) {
+	// Bound this read before fetching pivots. Later pivots cannot affect these IDs.
+	end, err := d.store.LatestTurnID(ctx)
+	if err != nil || since >= end {
 		return nil, err
 	}
-	var out []HistoryTurn
+	var pivots []masterPivotRecord
+	if raw, e := d.store.GetMeta(ctx, "master_pivots"); e == nil {
+		if err = json.Unmarshal([]byte(raw), &pivots); err != nil {
+			return nil, err
+		}
+	} else if e != store.ErrNotFound {
+		return nil, e
+	}
+	holder := d.cfg.Instance.InitialMaster
+	for len(pivots) > 0 && since > pivots[0].AfterTurn {
+		holder = pivots[0].To
+		pivots = pivots[1:]
+	}
 	prevMaster := ""
-	for _, t := range turns {
-		if t.AgentID != masterAtTurn(t.ID) {
-			continue
+	if since > 0 {
+		prevMaster = holder
+	}
+	var out []HistoryTurn
+	for since < end {
+		turns, e := d.store.ListTurnsSinceID(ctx, since, 200)
+		if e != nil {
+			return nil, e
 		}
-		items, _ := d.store.GetTranscriptItems(ctx, t.ID)
-		ht := HistoryTurn{Turn: t, Items: items}
-		if prevMaster != "" && prevMaster != t.AgentID {
-			ht.PivotFrom = prevMaster
+		if len(turns) == 0 {
+			break
 		}
-		prevMaster = t.AgentID
-		out = append(out, ht)
+		for _, t := range turns {
+			if t.ID > end {
+				return out, nil
+			}
+			since = t.ID
+			for len(pivots) > 0 && t.ID > pivots[0].AfterTurn {
+				holder = pivots[0].To
+				pivots = pivots[1:]
+			}
+			if t.AgentID != holder {
+				continue
+			}
+			ht := HistoryTurn{Turn: t}
+			if !summary {
+				ht.Items, err = d.store.GetTranscriptItems(ctx, t.ID)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if prevMaster != "" && prevMaster != holder {
+				ht.PivotFrom = prevMaster
+			}
+			prevMaster = holder
+			out = append(out, ht)
+			if len(out) == 200 {
+				return out, nil
+			}
+		}
 	}
 	return out, nil
 }

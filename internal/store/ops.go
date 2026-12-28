@@ -1208,10 +1208,25 @@ func (s *Store) TransferLease(ctx context.Context, resource, fromHolder, toHolde
 	if err != nil {
 		return nil, err
 	}
+	if resource == "role/master" {
+		if err := recordMasterPivot(ctx, tx, fromHolder, toHolder, nextEpoch); err != nil {
+			return nil, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return &Lease{Resource: resource, Holder: toHolder, Epoch: nextEpoch, Scope: scope, ExpiresAt: ptrInt64(exp)}, nil
+}
+
+// Append to the existing timeline under the same writer lock as the lease.
+// A pivot between turns N and N+1 applies only to IDs greater than N.
+func recordMasterPivot(ctx context.Context, tx *sql.Tx, from, to string, epoch int64) error {
+	_, err := tx.ExecContext(ctx, `
+ INSERT INTO instance_meta(key,value_json) VALUES('master_pivots',
+ json_array(json_object('from',?,'to',?,'epoch',?,'after_turn',(SELECT COALESCE(MAX(id),0) FROM turns))))
+ ON CONFLICT(key) DO UPDATE SET value_json=json_insert(value_json,'$[#]',json_extract(excluded.value_json,'$[0]'))`, from, to, epoch)
+	return err
 }
 
 func (s *Store) ForceSetMaster(ctx context.Context, agentID string) (*Lease, error) {
@@ -1222,36 +1237,23 @@ func (s *Store) ForceSetMaster(ctx context.Context, agentID string) (*Lease, err
 		return nil, err
 	}
 	defer tx.Rollback()
-
-	var epoch int64
-	err = tx.QueryRowContext(ctx, `SELECT epoch FROM leases WHERE resource = 'role/master'`).Scan(&epoch)
-	if err == sql.ErrNoRows {
-		epoch = 0
-		_, err = tx.ExecContext(ctx,
-			`INSERT INTO leases(resource, holder, epoch, scope, bound_turn_id, expires_at) VALUES ('role/master', ?, 1, 'manual_role', NULL, NULL)`,
-			agentID)
-		if err != nil {
-			return nil, err
-		}
-		if err := tx.Commit(); err != nil {
-			return nil, err
-		}
-		return &Lease{Resource: "role/master", Holder: agentID, Epoch: 1, Scope: "manual_role"}, nil
+	var prev string
+	if err = tx.QueryRowContext(ctx, `SELECT coalesce((SELECT holder FROM leases WHERE resource='role/master'),'')`).Scan(&prev); err != nil {
+		return nil, err
 	}
+	l := Lease{Resource: "role/master", Holder: agentID, Scope: "manual_role"}
+	err = tx.QueryRowContext(ctx, `INSERT INTO leases(resource,holder,epoch,scope) VALUES('role/master',?,1,'manual_role')
+ ON CONFLICT(resource) DO UPDATE SET holder=excluded.holder,epoch=epoch+1,scope=excluded.scope,bound_turn_id=NULL,expires_at=NULL RETURNING epoch`, agentID).Scan(&l.Epoch)
 	if err != nil {
 		return nil, err
 	}
-	nextEpoch := epoch + 1
-	_, err = tx.ExecContext(ctx,
-		`UPDATE leases SET holder = ?, epoch = ?, scope = 'manual_role', bound_turn_id = NULL, expires_at = NULL WHERE resource = 'role/master'`,
-		agentID, nextEpoch)
-	if err != nil {
+	if err = recordMasterPivot(ctx, tx, prev, agentID, l.Epoch); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
+	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
-	return &Lease{Resource: "role/master", Holder: agentID, Epoch: nextEpoch, Scope: "manual_role"}, nil
+	return &l, nil
 }
 
 func (s *Store) GetLease(ctx context.Context, resource string) (*Lease, error) {
@@ -1398,6 +1400,15 @@ func (s *Store) CommitWakeTurn(ctx context.Context, p WakeCommitParams) (*Turn, 
 	// may have passed the advisory check on the same tick.
 	if err := checkTurnLimit(ctx, tx, p.MaxTotalTurns); err != nil {
 		return nil, err
+	}
+	if p.WakeType == "human_prompt" {
+		var current bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM leases WHERE resource='role/master' AND holder=?)`, p.AgentID).Scan(&current); err != nil {
+			return nil, err
+		}
+		if !current {
+			return nil, ErrStaleLease
+		}
 	}
 	// Changes between evaluation and commit invalidate this candidate.
 	// Leave its events and cursor untouched for the next reconciliation.
@@ -1756,6 +1767,12 @@ func (s *Store) listTurns(ctx context.Context, agentID string, beforeID int64, l
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) LatestTurnID(ctx context.Context) (int64, error) {
+	var id int64
+	err := s.rdb.QueryRowContext(ctx, "SELECT COALESCE(MAX(id),0) FROM turns").Scan(&id)
+	return id, err
 }
 
 func (s *Store) ListTurnsSinceID(ctx context.Context, sinceTurnID int64, limit int) ([]Turn, error) {

@@ -140,7 +140,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		d.recordMasterPivot(runCtx, "", masterLease.Holder, masterLease.Epoch)
+
 	}
 	if snap, err := json.Marshal(map[string]any{"holder": masterLease.Holder, "epoch": masterLease.Epoch}); err == nil {
 		_ = hb.PublishRetained("sys/instance/master", snap)
@@ -295,20 +295,6 @@ type masterPivotRecord struct {
 	To        string `json:"to"`
 	Epoch     int64  `json:"epoch"`
 	AfterTurn int64  `json:"after_turn"`
-}
-
-func (d *Daemon) recordMasterPivot(ctx context.Context, from, to string, epoch int64) {
-	var list []masterPivotRecord
-	if raw, err := d.store.GetMeta(ctx, "master_pivots"); err == nil {
-		_ = json.Unmarshal([]byte(raw), &list)
-	}
-	var lastTurn int64
-	if turns, err := d.store.ListTurns(ctx, "", 1); err == nil && len(turns) > 0 {
-		lastTurn = turns[0].ID
-	}
-	list = append(list, masterPivotRecord{From: from, To: to, Epoch: epoch, AfterTurn: lastTurn})
-	b, _ := json.Marshal(list)
-	_ = d.store.SetMeta(ctx, "master_pivots", string(b))
 }
 
 func (d *Daemon) broadcastPermissionRequest(req harness.PermissionRequest) {
