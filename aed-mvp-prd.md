@@ -24,7 +24,7 @@
 
 | 组件 | 明确选型与约束 |
 |---|---|
-| 语言与构建 | Go 1.23+，`CGO_ENABLED=0` 单文件编译 `cmd/aed` |
+| 语言与构建 | Go 1.27.5+（与 `go.mod` 一致），`CGO_ENABLED=0` 单文件编译 `cmd/aed` |
 | 嵌入式数据库 | `modernc.org/sqlite`，开启 `PRAGMA journal_mode=WAL;`、`PRAGMA synchronous=NORMAL;`、`PRAGMA foreign_keys=ON;`、启用 `FTS5`；**所有写操作经过单一序列化 Writer 连接（`MaxOpenConns(1)` for writer，独立只读连接池供 `aed_inspect` 并发读）** |
 | 嵌入式 MQTT | `github.com/mochi-mqtt/server/v2`，启用 `InlineClient: true`，禁用 Mochi 内置持久化 Store，挂载自定义 `AuthHook` 与 `SpineHook` |
 | ACP / MCP 协议 | 标准 JSON-RPC 2.0 over stdio（及面向不支持 `MCP-over-ACP` 节点的 `aed mcp-stdio` Unix Socket 桥接） |
