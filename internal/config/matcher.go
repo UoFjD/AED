@@ -44,14 +44,7 @@ func TopicMatch(filter, topic string) bool {
 			return false
 		}
 	}
-	if len(tParts) == len(fParts) {
-		return true
-	}
-	// Handle parent-level match for trailing "/#", e.g. filter "bus/#" matching topic "bus".
-	if len(fParts) == len(tParts)+1 && fParts[len(fParts)-1] == "#" {
-		return true
-	}
-	return false
+	return len(tParts) == len(fParts)
 }
 
 // TopicFilterSubset returns true if every topic matched by child is also matched by parent.
@@ -79,86 +72,23 @@ func TopicFilterSubset(parent, child string) bool {
 	if child == "#" {
 		return false
 	}
-	if !topicPartsSubset(pParts, cParts) {
-		return false
-	}
-	// Mochi's TopicsIndex does not match a trailing "+/#" against topics
-	// ending at that '+' level. A child must not match those excluded topics.
-	if len(pParts) >= 2 && pParts[len(pParts)-2] == "+" && pParts[len(pParts)-1] == "#" {
-		m := len(pParts) - 1
-		childQuirk := len(cParts) >= 2 && cParts[len(cParts)-2] == "+" && cParts[len(cParts)-1] == "#"
-		if !(childQuirk && len(cParts)-1 == m) && childCanMatchLength(cParts, pParts[:m]) {
-			return false
-		}
-	}
-	return true
-}
-
-func topicPartsSubset(pParts, cParts []string) bool {
-	for i := 0; i < len(pParts); i++ {
-		pp := pParts[i]
+	for i, pp := range pParts {
 		if pp == "#" {
-			return i == len(pParts)-1
-		}
-		if i >= len(cParts) {
-			// parent has more required segments; only valid if next parent segment is '#'
-			return i == len(pParts)-1 && pp == "#"
-		}
-		cp := cParts[i]
-		if cp == "#" {
-			// child matches arbitrary depth from i, while parent does not end in '#' at i.
-			return false
-		}
-		if pp == "+" {
-			continue
-		}
-		if cp == "+" || pp != cp {
-			return false
-		}
-	}
-	if len(cParts) == len(pParts) {
-		return true
-	}
-	return len(pParts) == len(cParts)+1 && pParts[len(pParts)-1] == "#"
-}
-
-// childCanMatchLength reports whether the standard child filter can match a
-// topic with len(prefix) levels matching prefix.
-func childCanMatchLength(cParts, prefix []string) bool {
-	m := len(prefix)
-	if len(cParts) > 0 && cParts[len(cParts)-1] == "#" {
-		cPrefix := cParts[:len(cParts)-1]
-		if len(cPrefix) > m {
-			return false
-		}
-		return filterPartsCompatible(cPrefix, prefix[:len(cPrefix)])
-	}
-	if len(cParts) != m {
-		return false
-	}
-	return filterPartsCompatible(cParts, prefix)
-}
-
-func filterPartsCompatible(a, b []string) bool {
-	for i := 0; i < len(a) && i < len(b); i++ {
-		if a[i] == "+" && b[i] == "+" {
-			continue
-		}
-		if a[i] == "+" || b[i] == "+" {
-			other := a[i]
-			if a[i] == "+" {
-				other = b[i]
-			}
-			if i == 0 && strings.HasPrefix(other, "$") {
+			if i != len(pParts)-1 {
 				return false
 			}
-			continue
+			// Mochi requires one more level after +/#. The child
+			// must either require that level or end in +/# itself.
+			if i > 0 && pParts[i-1] == "+" {
+				return len(cParts) > i && (cParts[i] != "#" || cParts[i-1] == "+")
+			}
+			return true
 		}
-		if a[i] != b[i] {
+		if i >= len(cParts) || cParts[i] == "#" || (pp != "+" && pp != cParts[i]) {
 			return false
 		}
 	}
-	return true
+	return len(pParts) == len(cParts)
 }
 
 // MatchPrincipal matches simple wildcard principal specs like "ext:*" or exact names.
