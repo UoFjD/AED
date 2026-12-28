@@ -47,45 +47,29 @@ func ShellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-func sshOptionKey(opt string) string {
-	opt = strings.TrimSpace(opt)
-	if i := strings.IndexAny(opt, "= \t"); i >= 0 {
-		opt = opt[:i]
-	}
-	return strings.ToLower(opt)
-}
-
-// SSHCommandOptions returns -o option arguments for noninteractive, bounded ssh
-// connections. BatchMode and ConnectTimeout defaults, plus extra options such
-// as ExitOnForwardFailure, are included only when not already specified in
-// callerArgs.
-func SSHCommandOptions(callerArgs []string, extra ...string) []string {
-	specified := make(map[string]bool)
-	for i := 0; i < len(callerArgs); i++ {
-		arg := callerArgs[i]
-		switch {
-		case arg == "-o" && i+1 < len(callerArgs):
-			i++
-			if key := sshOptionKey(callerArgs[i]); key != "" {
-				specified[key] = true
-			}
-		case strings.HasPrefix(arg, "-o") && len(arg) > 2:
-			if key := sshOptionKey(arg[2:]); key != "" {
-				specified[key] = true
-			}
-		}
-	}
-	defaults := make([]string, 0, 2+len(extra))
-	defaults = append(defaults, "BatchMode=yes", "ConnectTimeout="+defaultSSHConnectTimeoutSeconds)
-	defaults = append(defaults, extra...)
-	var out []string
-	for _, opt := range defaults {
-		key := sshOptionKey(opt)
-		if key == "" || specified[key] {
+// SSHCommandOptions supplies noninteractive defaults without duplicating
+// configured -oKey=value or -o "Key value" arguments.
+func SSHCommandOptions(args []string, extra ...string) []string {
+	seen := map[string]bool{}
+	for i := 0; i < len(args); i++ {
+		opt, ok := strings.CutPrefix(args[i], "-o")
+		if !ok {
 			continue
 		}
-		specified[key] = true
-		out = append(out, "-o", opt)
+		if opt == "" && i+1 < len(args) {
+			i++
+			opt = args[i]
+		}
+		if key := strings.FieldsFunc(opt, func(r rune) bool { return r == '=' || r == ' ' || r == '\t' }); len(key) > 0 {
+			seen[strings.ToLower(key[0])] = true
+		}
+	}
+	var out []string
+	for _, opt := range append([]string{"BatchMode=yes", "ConnectTimeout=" + defaultSSHConnectTimeoutSeconds}, extra...) {
+		key, _, _ := strings.Cut(opt, "=")
+		if !seen[strings.ToLower(key)] {
+			out = append(out, "-o", opt)
+		}
 	}
 	return out
 }

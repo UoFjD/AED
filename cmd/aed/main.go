@@ -82,7 +82,7 @@ func usage() {
 Usage:
   aed up [config.toml]
   aed down [config.toml]
-  aed status [config.toml]
+  aed status [--verbose] [config.toml]
   aed acp [config.toml]
   aed pub [-c config.toml] <topic> <json_or_text>
   aed sub [-c config.toml] [--since-seq N] [topic_filter]
