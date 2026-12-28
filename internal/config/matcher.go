@@ -11,7 +11,14 @@ func TopicMatch(filter, topic string) bool {
 	if filter == "" || topic == "" {
 		return false
 	}
-	if filter == "#" || filter == "*" {
+	if filter == "*" {
+		filter = "#"
+	}
+	// [MQTT-4.7.1-1] [MQTT-4.7.1-2]: root wildcards do not match '$'-prefixed topics.
+	if strings.HasPrefix(topic, "$") && (strings.HasPrefix(filter, "#") || strings.HasPrefix(filter, "+")) {
+		return false
+	}
+	if filter == "#" {
 		return true
 	}
 	fParts := strings.Split(filter, "/")
@@ -20,7 +27,15 @@ func TopicMatch(filter, topic string) bool {
 	for i := 0; i < len(fParts); i++ {
 		fp := fParts[i]
 		if fp == "#" {
-			return i == len(fParts)-1
+			if i != len(fParts)-1 {
+				return false
+			}
+			// Mochi's TopicsIndex does not match the parent level for a
+			// trailing "+/#" when the last topic level was matched by '+'.
+			if i == len(tParts) && fParts[i-1] == "+" {
+				return false
+			}
+			return true
 		}
 		if i >= len(tParts) {
 			return false
@@ -44,15 +59,42 @@ func TopicFilterSubset(parent, child string) bool {
 	if parent == "" || child == "" {
 		return false
 	}
-	if parent == "#" || parent == "*" {
-		return true
+	if parent == "*" {
+		parent = "#"
 	}
-	if child == "#" || child == "*" {
-		return false
+	if child == "*" {
+		child = "#"
 	}
 	pParts := strings.Split(parent, "/")
 	cParts := strings.Split(child, "/")
 
+	// [MQTT-4.7.1-1] [MQTT-4.7.1-2]: a root wildcard parent cannot match the
+	// '$'-prefixed topics matched by a child with a literal '$' first level.
+	if strings.HasPrefix(cParts[0], "$") && (pParts[0] == "#" || pParts[0] == "+") {
+		return false
+	}
+	if parent == "#" {
+		return true
+	}
+	if child == "#" {
+		return false
+	}
+	if !topicPartsSubset(pParts, cParts) {
+		return false
+	}
+	// Mochi's TopicsIndex does not match a trailing "+/#" against topics
+	// ending at that '+' level. A child must not match those excluded topics.
+	if len(pParts) >= 2 && pParts[len(pParts)-2] == "+" && pParts[len(pParts)-1] == "#" {
+		m := len(pParts) - 1
+		childQuirk := len(cParts) >= 2 && cParts[len(cParts)-2] == "+" && cParts[len(cParts)-1] == "#"
+		if !(childQuirk && len(cParts)-1 == m) && childCanMatchLength(cParts, pParts[:m]) {
+			return false
+		}
+	}
+	return true
+}
+
+func topicPartsSubset(pParts, cParts []string) bool {
 	for i := 0; i < len(pParts); i++ {
 		pp := pParts[i]
 		if pp == "#" {
@@ -78,6 +120,45 @@ func TopicFilterSubset(parent, child string) bool {
 		return true
 	}
 	return len(pParts) == len(cParts)+1 && pParts[len(pParts)-1] == "#"
+}
+
+// childCanMatchLength reports whether the standard child filter can match a
+// topic with len(prefix) levels matching prefix.
+func childCanMatchLength(cParts, prefix []string) bool {
+	m := len(prefix)
+	if len(cParts) > 0 && cParts[len(cParts)-1] == "#" {
+		cPrefix := cParts[:len(cParts)-1]
+		if len(cPrefix) > m {
+			return false
+		}
+		return filterPartsCompatible(cPrefix, prefix[:len(cPrefix)])
+	}
+	if len(cParts) != m {
+		return false
+	}
+	return filterPartsCompatible(cParts, prefix)
+}
+
+func filterPartsCompatible(a, b []string) bool {
+	for i := 0; i < len(a) && i < len(b); i++ {
+		if a[i] == "+" && b[i] == "+" {
+			continue
+		}
+		if a[i] == "+" || b[i] == "+" {
+			other := a[i]
+			if a[i] == "+" {
+				other = b[i]
+			}
+			if i == 0 && strings.HasPrefix(other, "$") {
+				return false
+			}
+			continue
+		}
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // MatchPrincipal matches simple wildcard principal specs like "ext:*" or exact names.
@@ -112,12 +193,9 @@ func HasCapability(caps []string, required string) bool {
 		}
 		switch reqKind {
 		case "emit", "sub", "wake", "slot:read", "slot:write", "lease":
-			if cVal == "*" || cVal == "#" {
-				return true
-			}
 			// If required is itself a filter (contains + or #), require filter subset;
 			// otherwise treat required as a concrete topic/resource.
-			if strings.ContainsAny(reqVal, "+#") {
+			if reqVal == "*" || strings.ContainsAny(reqVal, "+#") {
 				if TopicFilterSubset(cVal, reqVal) {
 					return true
 				}
