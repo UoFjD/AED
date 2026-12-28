@@ -53,6 +53,8 @@ name = "ffff-cpu"
 workspace = "."                  # Git 仓库根目录（相对于配置文件）
 initial_master = "arch"          # 初始授予 role/master 租约的 agent id
 max_grounding_ttl = 8            # 人类/外部现实事件赋予的初始唤醒 TTL
+max_concurrent_turns = 0         # 实例同时运行的 Turn 上限，0 不额外限制
+max_total_turns = 0              # 该数据库累计 Turn 上限，0 不额外限制
 wake_debounce_ms = 500           # 脉冲广播合并静默窗口
 default_lease_ttl_sec = 900      # 跨 Turn 租约最大默认秒数
 
@@ -421,6 +423,10 @@ stateDiagram-v2
 - 当一条事件 `grounding_ttl == 0` 时：照常写入 `events` 表并可供 `passive` 读取，但**不触发任何其他 Agent 的 `wake` 订阅**，同时内核单次发出 `irq/warn/ttl_exhausted`（自身 `ttl = 0`，仅通知人类监控端，不唤醒 AI）。
 - TTL 约束连续衍生的传播深度。受信任的外部脚本若转发旧输入，也可能重新启动自主传播。内核不检测内容新颖性，独立保留每个 Agent 的 `max_turns`、子节点并发和派生预算限制。
 
+实例的两个可选上限按非负整数配置。并发满时保留待处理请求和触发依据。累计上限按数据库中全部 Turn 行计算，重启不清零，已占额度的 Pending Turn 仍可执行。额度在提交派发事务时最终校验，耗尽时拒绝新增 Turn，前端会收到明确错误。上限不限制单轮模型费用、事件数或外部脚本的工作量。
+
+完整重启后，缺少运行配置的动态成员停止调度，解除租约并取消等待，保留责任、工作树、历史和分支。静态节点按当前配置扣除历代子节点已用轮次，未用分配不再占用父节点预算。参见[人工交接](docs/recovery.md)。
+
 ### 6.4 静默死锁（Quiescent Deadlock）巡检算法
 每次任何 Agent 进入 `Idle` / `Fault` 且当前待派发唤醒队列为空时，若同时满足：
 1. 所有 Agent 均不为 `Running`；
@@ -428,12 +434,17 @@ stateDiagram-v2
 3. `SELECT COUNT(*) FROM obligations WHERE status IN ('open', 'claimed') > 0`；
 则等待 `2s` 二次确认后，内核向 `irq/critical/quiescent_deadlock` 发布告警事件，并强制以 `grounding_ttl = 2` 唤醒当前 `role/master` 持有者介入善后（同一批孤儿契约仅自动唤醒 Master 一次，若 Master 处理后仍静默，则挂起等待人类介入，防止死锁巡检自身变成死循环）。
 
+当其他节点还有有效 Wait 时，另检查没有自身 Wait 的空闲本地责任人。对这些未结责任，在同样的静默确认后发往同一主题，TTL 为 0，供观察者读取，不主动唤醒或重派。外部责任人不参与这一分支。
+
 ---
 
 ## 7. ACP 客户端适配与外部交互接口
 
 ### 7.1 四大 CLI 的握手能力声明、MCP 注入与崩溃恢复
-启动子进程（`cmd.Dir = agent.worktree_path`，远程节点通过 `ssh -o ExitOnForwardFailure=yes -R <remote_sock>:<local_run_sock> <host> "cd <remote_workspace> && ..."`）并执行 ACP `initialize`：
+
+ACP 初始化及会话建立共用 30 秒。CLI 等待实例就绪的期限为 35 秒，以便呈现故障节点。SSH 默认非交互，连接默认 10 秒，远端 Git 命令单次上限 15 秒，调用方更短的期限优先。远端 SSH 服务须允许反向 Unix Socket 转发。
+
+启动子进程（`cmd.Dir = agent.worktree_path`，远程节点通过 `ssh -o ExitOnForwardFailure=yes -R <remote_sock>:<local_mcp_sock> <host> "cd <remote_workspace> && ..."`）并执行 ACP `initialize`：
 - **`clientCapabilities` 声明为 `{}`（空能力集）**：**故意不声明宿主代管 `fs/*` 与 `terminal/*`**，迫使四大 CLI 直接使用各自内置的原生文件系统与 Shell 执行器在所属 `worktree_path`（及远程主机本地环境）就地执行命令，避免跨 SSH 反向代理本地文件/终端的错位灾难。`file_touches` 表由 ACP `session/update` 中的 `tool_call.locations` **结合** `OnTurnEnd` 前后 `git status/diff` 变更列表共同提取。
 - **`permission_mode = "auto_worktree"` 判定细则**：自动批准所有只读请求、工作目录位于该 Agent Worktree 内的 Shell/Terminal 执行（确保 Agent 可自主执行测试与 `git add/commit`），以及目标路径全部落在 `agent.worktree_path` 内的文件写请求；凡明确指向 `agent.worktree_path` 之外的文件写操作一律拒绝。
 - **信任边界**：Shell 执行请求须显式提供工作目录，缺失时拒绝自动批准。目录检查无法约束命令的全部副作用。同 UID 的 Agent 和管理端属于同一信任域，不可信代码需另外隔离。
@@ -447,7 +458,7 @@ stateDiagram-v2
 ### 7.2 面向 Alma / Zed 的 `aed acp` 薄前端行为
 `aed acp [path/to/aed.toml]` 是一个无状态 stdio 桥接进程，连接实例的 `run.sock`：
 - **非破坏性附着（类 `tmux attach`）**：外部 IDE/Alma 连接后无论调用 `session/new` 还是 `session/load`，均**非破坏性地附着**到实例唯一的外部主控逻辑会话，绝不重置当前 Master 的上下文。
-- **并发排队与取消边界**：收到外部 IDE 的 `session/prompt` 时，若当前 `role/master` 处于 `Idle` 则立即执行并实时流式回传 `session/update`；若 Master 正忙于后台自主 Turn，则将该人类输入排入最高优队首并保持外部 `session/prompt` RPC 挂起，待当前后台 Turn 结束后紧接着执行人类 Turn 并流式返回。用户在 IDE 点击停止（发出 `session/cancel`）**仅取消 Master 当前正在执行的 Turn**，不影响其他后台 Worker（全局急停需显式执行 `aed flatline`）。
+- **并发排队与取消边界**：收到外部 IDE 的 `session/prompt` 时，若当前 `role/master` 处于 `Idle` 则立即执行并实时流式回传 `session/update`；若 Master 正忙于后台自主 Turn，则将该人类输入排入最高优队首并保持外部 `session/prompt` RPC 挂起，待当前后台 Turn 结束后紧接着执行人类 Turn 并流式返回。排队期间主控不可用时，调用收到错误。切换到可用主控后由当前持有者处理仍在排队的输入。客户端断连撤销尚未派发的排队请求，已经运行的 Turn 可继续。human:acp 的 inbox/master 事件保留审计记录，仅通过专用队列派发，避免重复唤醒。用户在 IDE 点击停止（发出 `session/cancel`）**仅取消 Master 当前正在执行的 Turn**，不影响其他后台 Worker（全局急停需显式执行 `aed flatline`）。
 - **严禁非法悬空推送（Unsolicited Updates）**：当外部 IDE 没有在途的 `session/prompt` RPC 时，即使 Master 在后台被 MQTT 唤醒执行了自主轮次，`aed acp` **也不向空闲 stdio 管道裸推悬空 `session/update`**（防止违反客户端状态机）；后台新增的 Master 轮次完整保存在 SQLite 中——客户端重连调 `session/load` 时按实例时间轴完整回放（跨 Master Pivot 时统一回放历任 `role/master` 轮次并在切换处插入系统分隔提示），或在下一次人类发起 `session/prompt` 的响应流开头以简要 `[Background turns completed: ...]` 摘要块先行同步。
 - **权限审批**：策略为 `delegate` 时，通过 MQTT `human/permission/<req_id>` 发布通知并向已连接的 ACP 客户端转发。审批通过本地控制面提交，可用 `aed approve <req_id>` 或附加 `--deny`。外部 MQTT 脚本不能代替人审批。
 
@@ -455,16 +466,22 @@ stateDiagram-v2
 ```bash
 aed up [config.toml]                 # 启动后台实例（幂等）
 aed down [config.toml]               # 优雅停止所有 ACP 进程并关闭实例
-aed status [config.toml]             # 打印实例内所有 Agent 状态、Worktree、Lease、未结 Obligation
+aed status [--verbose] [config.toml]             # 打印实例内所有 Agent 状态、Worktree、Lease、未结 Obligation
 aed acp [config.toml]                # 作为标准 ACP Agent stdio 入口（未启动则自动 up）
 aed pub <topic> <json_or_text>       # 从命令行或 Makefile 发送外部锚定事件（重置满血 TTL）
-aed sub [topic_filter]               # 订阅并流式打印事件脊柱（默认 '#'，经 run.sock 输出含 seq/ttl 的富日志）
+aed interrupted [-c config.toml] list          # 列出未确认的中断
+aed interrupted [-c config.toml] ack <turn_id> # 确认，不自动重放
+aed sub [-c config.toml] [--since-seq N] [topic_filter]               # 订阅并流式打印事件脊柱（默认 '#'，经 run.sock 输出含 seq/ttl 的富日志）
 aed master [set <agent_id>]          # 查看或强制切换当前 role/master 租约（递增 epoch）
 aed approve <req_id> [--deny]        # 命令行批准或拒绝挂起的权限请求
 aed shock <agent_id> [message]       # 手动电击唤醒指定空闲 Agent
 aed flatline                         # 紧急熔断：取消所有正在运行的 Turn 并冻结自动唤醒
 aed resume                           # 解除 flatline 冻结状态并触发一次全局 Reconcile()
 ```
+
+`aed sub` 默认从建立订阅时的最新序号开始。显式 `--since-seq N` 按升序补读 `seq > N` 的匹配记录，0 从头读取。断开时以最后一个成功读取的序号续读。Hub 的有界通知只用于触发查询，历史以 SQLite 为准。该选项不改变 Agent 的 Watch、Inbox ACK 或 Await。
+
+`aed status --verbose` 展示订阅边界、游标、Mask、Wait、预算、近期触发和适配器故障阶段。模型选择获接受只证明请求被接受。缺少实际模型元数据时显示 unknown。参见[离线运维](docs/operations.md)和[轨迹分析](docs/trajectory.sql)。
 
 ---
 
