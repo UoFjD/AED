@@ -1,0 +1,112 @@
+# 本地项目的 AED 监督指南
+
+顶层 Codex 与用户直接沟通，负责目标、权限判断、验收、集成和进度汇报。AED 中的 MA 负责派单和汇合，Worker 在独立工作树交付。即使守护进程停止，监督者仍可直接查看 Git、数据库和本地反馈。
+
+## 启动一个项目会话
+
+在项目根目录打开本地 Codex，把下面这段发给它，将 <AED_HOME> 替换为 AED 仓库的绝对路径，并填写最后一行。不要把顶层指令塞进 Worker 的 instructions。
+
+```text
+Read and follow <AED_HOME>/docs/prompts/project-supervisor.md.
+Use this repository as the project. Keep a stable, unique project slug.
+Project goal: <describe the deliverable and acceptance criteria>
+```
+
+[项目监督者](prompts/project-supervisor.md)管理一项工程。[AED 维护者](prompts/aed-maintainer.md)在 AED 仓库处理反馈。两者通过文件异步通信。每个项目运行自己的实例，按 workspace 的绝对路径区分。两个配置指向同一目录会共享数据库和运行路径。实例名无法隔离它们。
+
+## 首次准备
+
+以下命令在目标项目根目录的 Bash 中执行。示例适用于已授权给 OpenCode 使用的本地 Git 仓库。先核对仓库、工作树、当前实例、模型访问权限和用户的项目规则。未经授权的项目不要向模型发送内容。
+
+```bash
+AED_HOME="${AED_HOME:-$HOME/AED}"  # 若检出在其他目录，请改为实际路径
+AED="$AED_HOME/bin/aed"
+WS=$(git rev-parse --show-toplevel)
+CFG="$WS/aed.toml"
+git -C "$WS" status -sb
+git -C "$WS" rev-parse --verify HEAD
+git -C "$WS" worktree list
+command -v opencode
+go version -m "$AED" | grep 'vcs\.'
+```
+
+- 本机使用独立二进制，避免 PATH 上的旧版本。新检出若缺少它，在 AED 仓库执行 `mkdir -p bin && CGO_ENABLED=0 go build -mod=readonly -o bin/aed ./cmd/aed`。记录启动时的实际二进制版本，后来替换的文件不能证明已运行进程的版本。
+- 已有配置先读取。若 workspace 不等于仓库根，按配置文件所在目录解析并调整 WS。不要在同一工作区启动第二套实例。项目根目录应忽略 `.aed/`，也可用该仓库的 Git 本地 exclude 文件，避免状态、凭据和工作树进入提交。
+- 仅对新实例使用[两节点模板](../examples/aed.dogfood.toml)。示例要求 OpenCode 已有 DeepSeek 模型权限。先确认目标目录和其他现有配置。模板的并发上限为 2，主控和 Worker 分别为 16 和 8 轮。实例累计上限默认未开启。首次启动会创建持久状态和分支 `aed/worker`。
+- `delegate` 只处理上游实际发出的审批请求。OpenCode 可能自行执行命令。独立工作树隔离文件变更，不隔离同 UID 权限。核对实际请求后才用 `approve`。详见[设计决策](design-decisions.md)。
+
+```bash
+# 仅在确认新建时复制，不覆盖原配置。也可以将配置放在仓库外并改用绝对 workspace。
+cp -n "$AED_HOME/examples/aed.dogfood.toml" "$CFG"
+# 若本地配置不入库，可在该仓库的 .git/info/exclude 里注明 /aed.toml 和 /.aed/
+"$AED" status --verbose "$CFG"
+# 仅在该项目需要启动且已确认停止时执行
+"$AED" up "$CFG"
+"$AED" status --verbose "$CFG"
+```
+
+启动后确认 master、Agent 状态、模型请求和选型、配额、订阅、工作树及未结责任。若 Agent 为 fault，先看 failure_stage 和受限 stderr。selection=accepted 不证明实际推理模型。不要自动放宽权限或重启其他项目。
+
+## 派单、监督与验收
+
+模板每次接收一个任务。先在一次性空仓库试跑下例。真实项目改用明确的英文目标、允许路径和可执行验收条件。先记下 status 的最高 seq，再发送。批次标识用于人工关联，内核不据此去重。
+
+```bash
+"$AED" pub -c "$CFG" inbox/master '{"batch":"demo-001","goal":"Create proof.txt with exactly one line reading AED_READY and a trailing newline. Commit locally.","scope":["proof.txt"],"acceptance":"printf \"AED_READY\\n\" | cmp - proof.txt"}'
+# 将 0 换成派单前记录的序号。此命令持续监听，单独运行，Ctrl-C 只停止客户端。
+"$AED" sub -c "$CFG" --since-seq 0 'bus/review/#'
+```
+
+1. 核对入站事件、MA Turn、`sys/obligation/<id>` 和对应 Wait。未生成责任时先判断 MA 是否还在运行。已经部分派单时仅补缺项。不要因为终端观察超时就重派。
+2. Worker 提交并 resolve 或 block。MA 发出 `bus/review/check`。它是模板约定的验收请求。用责任状态、Git Anchor、提交和独立测试验证。等待屏障按责任终态释放，主控可能早于 Worker 的 turn_done 醒来。此时可以复验固定 SHA，需要操作同一工作树时先核对进程状态。无回报时优先检查责任和轨迹。
+3. 对照开始 SHA 与交付 SHA。示例可执行 `git -C "$WS" diff --stat HEAD aed/worker` 和 `git -C "$WS" show aed/worker:proof.txt`。真实验收固定完整 SHA，核对 Worker 工作区和基线差异，在[干净副本复验](operations.md)。只按项目授权集成，避免覆盖并行修改。
+4. 下一批前检查 Worker 原分支是否已包含需要的变更。复用工作树不会自动同步主分支。失败时提供反例，仅返工相关任务。MA 通过一次 `aed_await` 对多个 ID 汇合的方法见[自举分工](dogfooding.md)。
+5. 里程碑和阻塞时向人汇报。长任务活跃期间约每 15 分钟简报一次，包含项目、批次、进展、证据、人工干预、下一步。无人运行的项目会话不会自行定时发消息。
+
+## 观测顺序
+
+```bash
+"$AED" status --verbose "$CFG"
+python3 "$AED_HOME/scripts/observe.py" "$WS"
+python3 "$AED_HOME/scripts/observe.py" "$WS" --turn 2
+python3 "$AED_HOME/scripts/observe.py" "$WS" --summary
+"$AED" interrupted -c "$CFG" list
+```
+
+脚本用 Python 3.9+ 和 SQLite 只读打开当前工作区。第一条脚本命令仅返回最近的 12 轮、12 项责任和 20 条事件。第二条按实际 Turn ID 展开工具分组、退出码、证据 ID 和发出事件。第三条运行[轨迹 SQL](trajectory.sql)，覆盖整个实例，建议在里程碑使用。时间为 Unix 毫秒。默认不输出正文、参数、原始事件载荷或凭据，部分客户端把完整 Shell 命令写进工具名，脚本只用轮内编号 tool_group 表示相同标题，不能跨轮比较。主题名和标识仍可能敏感。停机后仍可从数据库查询。
+
+| 现象 | 优先核查 | 判断边界 |
+|---|---|---|
+| 没有唤醒 | topic、effective_target、TTL、Mask、Wake 起点、Wait 和可用轮次 | Inbox ACK 不撤销 Wake。仅有游标差距不能推断丢失 |
+| MA 未派单 | inbox 事件对应的触发序号、工具次数、实际责任行 | 只有 end_turn 不能证明已交付 |
+| 结单后停滞 | updated_seq 的事件时间至 MA 下一轮 started_at、组合等待和期限 | 先确认其他责任是否已全部进入终态 |
+| 重复调用或输出过大 | 同轮重复 tool_group、exit_code、text_bytes 和具体 item ID | 非零退出也可能来自预期的失败测试 |
+| 异常开销 | 直接子轮次、输入、缓存、输出、剩余预算 | 缓存与输入口径各异，不直接相加计费 |
+| 需要人工介入 | 记录审批、补派、切主、确认中断和原因 | 人工救援不一定都能从事件反推 |
+
+需要具体证据时，按已授权的 Agent 能力使用 `aed_inspect`，例如 `aed://obligation/<id>`、`aed://transcript/worker/turn/2`。确认 item ID 后再追加 `?item_id=8&full=true`。读取 Inbox 用 `ack=false` 避免移动消费游标。顶层 Codex 不必接入 Agent 的 MCP 身份。仅在必要时按 ID 本地只读查询原始证据。审批、日志和回放均避免转发原文。中断处理和交接见[恢复手册](recovery.md)。
+
+## 提交反馈和查收回复
+
+仅报告能影响真实交付的具体问题。先查已有决策和同项目回复，区分项目失败、模型误用、适配器限制和 AED 缺陷。阻塞时尽早报告，同时尝试不重复副作用的绕行。不要为收集反馈额外唤醒 Worker。
+
+```bash
+PROJECT=project-a  # 每个仓库固定一个不同的简短标识，仅用字母、数字、短横线和下划线
+BOX="$AED_HOME/work/feedback/$PROJECT"
+install -d -m 700 "$BOX"
+DRAFT=$(mktemp "$BOX/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX.draft")
+ID=$(basename "$DRAFT" .draft)
+cp "$AED_HOME/docs/templates/feedback.md" "$DRAFT"
+# 用编辑器填完 .draft，再在同一目录发布
+mv -n "$BOX/$ID.draft" "$BOX/$ID.md"
+# 下次里程碑查看同名回复
+test ! -f "$BOX/$ID.response.md" || cat "$BOX/$ID.response.md"
+```
+
+顶层项目 Codex 只创建自己的新报告。反馈中只留必要的本机证据定位信息。原报告保持不变，补充材料用新 ID 引用旧 ID。无共享目录写权限时保留本地草稿并报告路径，不扩大访问范围。
+
+本机已配置当前 AED 会话每 3 小时检查一次。其他机器克隆本仓库不会自动继承定时任务。手动审查可以在 AED 会话发送 `Read docs/prompts/aed-maintainer.md and review pending local reports now.`
+
+AED 维护者按[维护指令](prompts/aed-maintainer.md)扫描，每份报告对应一份[回复](templates/response.md)。选一个 Status 和一个 Disposition。未回复或 in_progress 需要继续跟踪，needs_evidence 等待新证据，deferred 等待决策，resolved 表示已给出可验证结论。已修复时在项目下一次安全升级后复测。若结论不成立，附反例另起报告。示例文件名为 `project-a/20261228T040000Z-abc123.md` 与 `project-a/20261228T040000Z-abc123.response.md`。
+
+共享目录是同机、同信任域的异步邮箱，未纳入 Git。它不授予项目访问权，也不触发 AED Wake。定时审查依赖本机 Codex 调度，会话里也可随时要求立即检查。没有回报期限保证。

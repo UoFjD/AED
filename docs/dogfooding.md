@@ -1,5 +1,7 @@
 # AED 受监督自举
 
+入口见[跨项目监督指南](operator-guide.md)、[设计决策](design-decisions.md)、[项目启动指令](prompts/project-supervisor.md)和[AED 维护指令](prompts/aed-maintainer.md)。
+
 本项目默认由 DeepSeek Worker 实现，DeepSeek Master（MA）负责拆单、检查交付和汇报。需要独立判断或某个客户端出现兼容问题时，MA 可换用 agy 或 Codex ACP（gpt-6.2-sol）。这项偏好只用于项目开发，不改变 AED 的内核、模型默认值或工具命名。
 
 ## 每轮怎么跑
@@ -20,3 +22,9 @@ Master
 Worker
 
 > Reproduce the issue with a focused test. Use the supplied references first. Make the smallest correct change, run the relevant tests, and commit only assigned files in your worktree. Do not weaken existing tests. Resolve with the SHA and evidence, or block with a specific reason before ending the turn. Use the exact tool identifiers exposed by your client.
+
+## 跨项目监督演练
+
+2026-12-28 在独立空 Git 仓库使用 [两节点模板](../examples/aed.dogfood.toml) 和 AED 二进制 `a47980f`。顶层 Codex 通过 CLI 发布 `demo-001`。DeepSeek MA 在 Turn 1 派单并等待，Worker 在 Turn 2 提交和结单，MA 在 Turn 3 通过 `bus/review/check` 返回 SHA。独立复验确认仅新增指定文件且字节完全符合预期。
+
+责任在事件 4 结单，MA 已被唤醒，Worker 到事件 5 才发出 turn_done。用这条真实轨迹演练报告与回复，结论是沿用责任屏障并独立验收固定提交。报告和同名回复只保存在本机 `work/feedback/supervisor-demo/`。演练还发现工具名可能含完整命令，见 O08-C。只读脚本三种模式均已在停机后验证。

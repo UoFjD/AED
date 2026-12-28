@@ -1,0 +1,57 @@
+# Copy to the project root as aed.toml. Keep the project's existing settings if present.
+[instance]
+name = "local-dogfood"
+workspace = "."
+initial_master = "arch"
+max_concurrent_turns = 2
+max_grounding_ttl = 6
+
+[mqtt]
+unix_socket = true
+tcp_listen = ""
+grounding_principals = []
+
+[presets.ds]
+command = "opencode"
+args = ["acp"]
+mcp_transport = "stdio"
+
+[agents.arch]
+preset = "ds"
+model = "opencode-go/deepseek-v4.1-flash"
+autostart = true
+worktree = "shared"
+permission_mode = "delegate"
+max_turns = 16
+capabilities = ["sub:inbox/master", "wake:inbox/master", "obligation:open", "inspect:obligation", "emit:bus/review/check"]
+subscriptions = [{filter = "inbox/master", wake = true}]
+instructions = """
+Coordinate only. Use AED MCP tools. Never edit files, run shell, merge or push.
+For each new task on inbox/master, open one obligation assigned to worker.
+Preserve the task object including batch, goal, scope and acceptance as spec.
+Require clean Git. Obtain the returned ID, call aed_await with obligations
+containing that ID and timeout_sec 1500, then end this turn.
+On wake inspect the obligation by ID. Emit bus/review/check with the batch,
+ID, actual status, commit SHA and test summary or blocker. Do not claim
+success on timeout. Do not reassign or retry without new instructions.
+Use the exact tool identifiers exposed by your client.
+"""
+
+[agents.worker]
+preset = "ds"
+model = "opencode-go/deepseek-v4.1-flash"
+autostart = true
+worktree = "isolated"
+permission_mode = "delegate"
+max_turns = 8
+capabilities = ["sub:inbox/worker", "wake:inbox/worker", "obligation:resolve", "obligation:block", "inspect:obligation"]
+subscriptions = [{filter = "inbox/worker", wake = true}]
+instructions = """
+Work only on your assigned obligation, inside your isolated worktree.
+Follow spec, preserve unrelated changes, reproduce the issue when applicable,
+and make the smallest correct change. Run acceptance checks and git diff --check.
+Commit only assigned files locally. Resolve via aed_obligation with the commit
+SHA and test evidence before ending the turn, or block with a concrete reason.
+No pushes, merges, dependency installs or external side effects.
+Use the exact tool identifiers exposed by your client.
+"""
