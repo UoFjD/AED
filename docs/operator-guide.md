@@ -30,7 +30,7 @@ command -v opencode
 go version -m "$AED" | grep 'vcs\.'
 ```
 
-- 本机使用独立二进制，避免 PATH 上的旧版本。新检出若缺少它，在 AED 仓库执行 `mkdir -p bin && CGO_ENABLED=0 go build -mod=readonly -o bin/aed ./cmd/aed`。记录启动时的实际二进制版本，后来替换的文件不能证明已运行进程的版本。
+- 本机使用独立二进制，避免 PATH 上的旧版本。新检出若缺少它，在 AED 仓库执行 `mkdir -p bin && CGO_ENABLED=0 go build -trimpath -mod=readonly -o bin/aed ./cmd/aed`。记录启动时的实际二进制版本，后来替换的文件不能证明已运行进程的版本。
 - 已有配置先读取。若 workspace 不等于仓库根，按配置文件所在目录解析并调整 WS。不要在同一工作区启动第二套实例。项目根目录应忽略 `.aed/`，也可用该仓库的 Git 本地 exclude 文件，避免状态、凭据和工作树进入提交。
 - 仅对新实例使用[两节点模板](../examples/aed.dogfood.toml)。示例要求 OpenCode 已有 DeepSeek 模型权限。先确认目标目录和其他现有配置。模板的并发上限为 2，主控 128、Worker 64 是持续开发示例，首次启动前按下节估算并修改各自的 `max_turns`。实例累计上限默认未开启。首次启动会创建持久状态和分支 `aed/worker`。
 - `delegate` 只处理上游实际发出的审批请求。OpenCode 可能自行执行命令。独立工作树隔离文件变更，不隔离同 UID 权限。核对实际请求后才用 `approve`。详见[设计决策](design-decisions.md)。

@@ -24,7 +24,7 @@ From the repository root, on Linux with Git and Go 1.27.5 or later, run these co
 
 ```bash
 mkdir -p bin
-CGO_ENABLED=0 go build -mod=readonly -o bin/aed ./cmd/aed
+CGO_ENABLED=0 go build -trimpath -mod=readonly -o bin/aed ./cmd/aed
 AED="$PWD/bin/aed"
 "$AED" help
 go test -count=1 -v ./cmd/aed -run '^TestNorthStarEndToEndBinaryCLIAndACPWorkflow$'
